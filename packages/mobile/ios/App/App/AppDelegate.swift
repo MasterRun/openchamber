@@ -521,7 +521,8 @@ private final class MainFrameBridgeHandler: NSObject, WKScriptMessageHandler {
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.frameInfo.isMainFrame else { return }
-        if let body = message.body as? [String: Any], body["pluginId"] as? String == "ProxyLogin" {
+        if let body = message.body as? [String: Any], let plugin = body["pluginId"] as? String,
+           plugin == "ProxyLogin" || (plugin == "RuntimeWebSocket" && (body["options"] as? [String: Any])?["managed"] != nil) {
             let origin = message.frameInfo.securityOrigin
             guard origin.protocol == "capacitor", origin.host == "localhost", origin.port == 0,
                   ProxyLoginPlugin.isLocal(message.webView?.url) else { return }

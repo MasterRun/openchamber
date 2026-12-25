@@ -91,8 +91,9 @@ export const classifyProxyResponse = (target: ProxyTarget, phase: ProxyPhase, re
   return { kind: 'manual' };
 };
 
-type LoginOutcome = 'recheck-health' | 'paused' | 'stale' | 'manual';
-type OpenLogin = () => Promise<{ status: 'returned' | 'cancelled' }>;
+type LoginOutcome = 'recheck-health' | 'paused' | 'stale' | 'manual' | 'blocked' | 'failed';
+export type LoginStatus = 'returned' | 'cancelled' | 'blocked' | 'failed';
+type OpenLogin = () => Promise<{ status: LoginStatus }>;
 
 // One coordinator per mobile shell. Begin on selection/edit, not per request.
 export const createProxyAuthCoordinator = () => {
@@ -129,6 +130,7 @@ export const createProxyAuthCoordinator = () => {
         const result = await open();
         if (!isCurrent()) return;
         if (result.status === 'cancelled') cancel();
+        else if (result.status === 'blocked' || result.status === 'failed') finish?.(result.status);
         else finish?.(result.status === 'returned' ? 'recheck-health' : 'manual');
       }).catch(() => finish?.('manual'));
       return flight;

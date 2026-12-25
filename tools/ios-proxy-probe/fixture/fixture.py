@@ -1,5 +1,7 @@
 """Loopback-only HTTPS fixture. No upstream, persistent state or request logging."""
 
+import base64
+import hashlib
 import json
 import re
 import ssl
@@ -8,7 +10,7 @@ import threading
 import time
 from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 
 def origins(login, app):
@@ -39,6 +41,13 @@ class Server(ThreadingHTTPServer):
 def handler(login, app, parent):
     counts = dict(writes=0, sinks=0)
     marker = '='.join(('oc_fixture', 'oc-ios-v1'))
+    entry = app.geturl() + '/fixture/page'
+    query = '?redirect_uri=' + quote(entry, safe='')
+    steps = {
+        '/login': ('Sign in with synthetic data', '/api/user/login', dict(username='fixture', password='fixture'),
+                   'pending', '/totp'),
+        '/totp': ('Submit synthetic code', '/api/user/totp', {'code': '000000'}, 'verified', '/continue'),
+    }
     lock = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
@@ -50,13 +59,13 @@ def handler(login, app, parent):
         def send_error(self, code, *args):
             self.reply(code)
 
-        def reply(self, code, body=b'', mime='text/html; charset=utf-8', **headers):
+        def reply(self, code, body=b'', mime='text/html; charset=utf-8', script_policy='', **headers):
             self.send_response_only(code)
             self.send_header('Content-Type', mime)
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('Content-Security-Policy', "default-src 'none'; connect-src 'self'; "
-                             "form-action 'self' " + app.geturl() + "; frame-ancestors 'none'; base-uri 'none'")
+                             "form-action 'self' " + app.geturl() + "; frame-ancestors 'none'; base-uri 'none'" + script_policy)
             for name, value in headers.items():
                 self.send_header(name, value)
             self.end_headers()
@@ -64,6 +73,50 @@ def handler(login, app, parent):
 
         def json(self, data):
             self.reply(200, json.dumps(data).encode(), 'application/json')
+
+        def screen(self, body, script):
+            digest = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()
+            self.reply(200, document(f'{body}<script>{script}</script>'), script_policy=f"; script-src 'sha256-{digest}'")
+
+        def tinyauth(self, path, get):
+            cookies = self.headers.get('Cookie', '').split('; ')
+            if path in (*steps, '/continue'):
+                # Pin the entire query. Never interpolate a request target into HTML or JS.
+                if not get or self.path != path + query:
+                    return self.reply(400)
+                if path == '/continue':
+                    if 'oc_step=verified' not in cookies:
+                        return self.reply(403)
+                    return self.screen('Returning', 'window.location.assign(new URLSearchParams(window.location.search).get("redirect_uri"));')
+                if path == '/totp' and 'oc_step=pending' not in cookies:
+                    return self.reply(403)
+                label, api, payload, _, target = steps[path]
+                guard = 'if (!(await response.json()).totpPending) return;' if path == '/login' else ''
+                return self.screen(f'<button>{label}</button>', f'''
+document.querySelector('button').onclick = async () => {{
+    const response = await fetch('{api}', {{method: 'POST', redirect: 'error',
+        headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify({json.dumps(payload)})}});
+    if (!response.ok) return;
+    {guard}
+    const uri = new URLSearchParams(window.location.search).get('redirect_uri');
+    window.location.replace('{target}?redirect_uri=' + encodeURIComponent(uri));
+}};''')
+            for _, api, payload, step, _ in steps.values():
+                if self.path != api:
+                    continue
+                expected = json.dumps(payload, separators=(',', ':')).encode()
+                if (get or self.headers.get_all('Origin') != [login.geturl()]
+                        or self.headers.get_all('Content-Type') != ['application/json']
+                        or self.headers.get_all('Content-Length') != [str(len(expected))]
+                        or self.rfile.read(len(expected)) != expected):
+                    return self.reply(400)
+                if step == 'verified' and 'oc_step=pending' not in cookies:
+                    return self.reply(403)
+                result = dict(status=200, totpPending=step == 'pending')
+                return self.reply(200, json.dumps(result).encode(), 'application/json', **{
+                    'Set-Cookie': f'oc_step={step}; Path=/; Secure; HttpOnly; SameSite=Strict'
+                })
+            self.reply(404)
 
         def route(self):
             # Reject alternate request-target spellings, including normalized // paths.
@@ -76,12 +129,9 @@ def handler(login, app, parent):
             if not site:
                 return self.reply(421)
             get = self.command == 'GET'
-            body = b''
-            if not get and self.headers.get_all('Content-Length') == ['9']:
-                body = self.rfile.read(9)
             if site == login:
                 if self.path != '/fixture/login':
-                    return self.reply(404)
+                    return self.tinyauth(self.path.partition('?')[0], get)
                 if get:
                     return self.reply(200, document('<form action="/fixture/login" method="post">'
                                                     '<button>Start synthetic session</button></form>'))
@@ -92,6 +142,9 @@ def handler(login, app, parent):
                     'Set-Cookie': f'{marker}; Domain={parent}; Path=/fixture/; Secure; HttpOnly; SameSite=Strict'
                 })
 
+            body = b''
+            if not get and self.headers.get_all('Content-Length') == ['9']:
+                body = self.rfile.read(9)
             if self.path == '/fixture/sink':
                 with lock:
                     counts['sinks'] += 1

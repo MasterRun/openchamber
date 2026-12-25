@@ -1,4 +1,4 @@
-import { classifyProxyResponse, createProxyAuthCoordinator, type ProxyPhase, type ProxyResponse } from './mobileProxyAuth';
+import { classifyProxyResponse, createProxyAuthCoordinator, type LoginStatus, type ProxyPhase, type ProxyResponse } from './mobileProxyAuth';
 
 export type ProxyPolicy = { kind: 'tinyauth'; baseUrl: string; loginUrl: string };
 export type ProxyInstance = { id: string; proxy: ProxyPolicy; expectedServerId?: string };
@@ -13,10 +13,10 @@ type PasswordBody = {
 };
 type Instance = { instanceId: string };
 export type ProxyLoginPlugin = {
-  open(input: Instance & { loginUrl: string; returnUrl: string }): Promise<{ status: 'returned' | 'cancelled' }>;
+  open(input: Instance & { loginUrl: string; returnUrl: string }): Promise<{ status: LoginStatus }>;
   cancel(input: Instance): Promise<void>;
   clear(input: Instance): Promise<void>;
-  request(input: Instance & { baseUrl: string; loginUrl: string; phase: ProxyPhase; body?: PasswordBody }): Promise<ProxyResponse & { runtimeReady?: boolean }>;
+  request(input: Instance & { baseUrl: string; loginUrl: string; phase: ProxyPhase; body?: PasswordBody; expectedServerId?: string }): Promise<ProxyResponse & { runtimeReady?: boolean; lease?: string }>;
 };
 
 // Neither the QR parser nor normal direct URL inference can opt into this policy.
@@ -25,7 +25,9 @@ export const proxyPolicy = (base: string, login: string): ProxyPolicy | null => 
     const urls = [base.trim(), login.trim()];
     if (urls.some((value) => !/^https:\/\/[^/]/i.test(value) || /[\s\\?#@]|%(?:2f|5c|2e)|\/\.{1,2}(?:\/|$)/i.test(value))) return null;
     const [business, page] = urls.map((value) => new URL(value));
-    if (page.pathname === '/' || business.href === page.href) return null;
+    if (page.pathname === '/' || business.href === page.href || /^\/(totp|continue)\/?$/.test(page.pathname)) return null;
+    if ([page, business].some((url) => /%|\/\//.test(url.pathname))) return null;
+    if (page.origin === business.origin && /^\/(totp|continue)\/?$/.test(business.pathname)) return null;
     const baseUrl = business.href.replace(/\/+$/, '');
     if ([baseUrl, `${baseUrl}/health`, `${baseUrl}/auth/session`].includes(page.href.replace(/\/+$/, ''))) return null;
     return { kind: 'tinyauth', baseUrl, loginUrl: page.href };
@@ -41,7 +43,7 @@ export const parseProxyPolicy = (value: unknown, address: string): ProxyPolicy |
 };
 
 export type ProxyResult = {
-  kind: 'stale' | 'paused' | 'manual' | 'unavailable' | 'identity-mismatch' | 'rate-limited' | 'wrong-password'
+  kind: 'stale' | 'paused' | 'manual' | 'blocked' | 'failed' | 'unavailable' | 'identity-mismatch' | 'rate-limited' | 'wrong-password'
     | 'session-locked' | 'client-required' | 'tunnel-locked' | 'runtime-unavailable' | 'connected' | 'write-unknown';
   serverId?: string;
 };
@@ -69,9 +71,10 @@ const requestOnce = async (plugin: ProxyLoginPlugin, input: Parameters<ProxyLogi
   }
 };
 
-// An adapter must install the managed runtime synchronously. A successful login
-// alone cannot make the WebView's ordinary HTTP or stream transports usable.
-export const createProxyTransport = (plugin: ProxyLoginPlugin, activate?: (instance: ProxyInstance) => boolean) => {
+// Verify the native data path before publishing the endpoint. An overtaken
+// attempt must never switch the app away from the user's newer selection.
+type Activate = (instance: ProxyInstance, lease: string, signal: AbortSignal, current: () => boolean) => boolean | Promise<boolean>;
+export const createProxyTransport = (plugin: ProxyLoginPlugin, activate?: Activate) => {
   const auth = createProxyAuthCoordinator();
   const clearing = new Set<string>();
   let active: { id: string; partition: string; stop: (pause: boolean) => void; result: Promise<ProxyResult> } | undefined;
@@ -124,7 +127,7 @@ export const createProxyTransport = (plugin: ProxyLoginPlugin, activate?: (insta
         }
         const writing: boolean = phase === 'password';
         if (writing) wrote = true;
-        const response = await requestOnce(plugin, { ...input, phase, ...(writing ? { body: options.body } : {}) }, controller.signal);
+        const response = await requestOnce(plugin, { ...input, phase, expectedServerId: serverId, ...(writing ? { body: options.body } : {}) }, controller.signal);
         if (!current()) break;
         if (!response) return { kind: writing ? 'write-unknown' : 'unavailable' };
         const decision = classifyProxyResponse({ baseUrl, loginUrl, expectedServerId: serverId }, phase, response);
@@ -144,8 +147,12 @@ export const createProxyTransport = (plugin: ProxyLoginPlugin, activate?: (insta
           case 'verify-session':
             phase = 'session';
             break;
-          case 'ready':
-            return { kind: response.runtimeReady === true && activate?.(instance) === true ? 'connected' : 'runtime-unavailable', serverId };
+          case 'ready': {
+            const available = response.runtimeReady === true && response.lease && activate
+              && await activate({ ...instance, expectedServerId: serverId }, response.lease, controller.signal, current);
+            if (controller.signal.aborted) return { kind: 'stale' };
+            return { kind: available ? 'connected' : 'runtime-unavailable', serverId };
+          }
           default:
             return { kind: decision.kind };
         }

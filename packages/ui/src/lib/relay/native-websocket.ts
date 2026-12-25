@@ -11,6 +11,7 @@ const socketEventSchema = z.discriminatedUnion('type', [
 ]);
 
 interface NativeSocketOptions {
+  managed?: { instanceId: string; lease: string };
   id: string;
   url: string;
   headers: Record<string, string>;
@@ -54,6 +55,7 @@ export const openNativeWebSocket = (
   headers: Record<string, string>,
   protocols: string[] = [],
   plugin: NativeSocketPlugin = nativeSocket,
+  managed?: NativeSocketOptions['managed'],
 ): RelayTunnelWebSocket => {
   if (new Set(protocols).size !== protocols.length || protocols.some((value) => !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(value))) {
     throw new SyntaxError('Invalid WebSocket protocols');
@@ -141,7 +143,9 @@ export const openNativeWebSocket = (
     if (state === 3) { await handle.remove(); return; }
     listener = handle;
     opening = true;
-    writes = plugin.open({ id, url, headers: { ...headers }, protocols });
+    const options: NativeSocketOptions = { id, url, headers: { ...headers }, protocols };
+    if (managed) options.managed = managed;
+    writes = plugin.open(options);
     await writes;
   }).catch(fail);
   return socket;

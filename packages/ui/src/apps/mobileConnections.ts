@@ -24,7 +24,7 @@ import { readSessionStatus, untilAccessReady } from './mobileSessionAnswer';
 import { fetchThroughRelayOnce, fetchThroughRelayWithRetry } from './mobileRelayFetch';
 import { mobileHeadersForUrl, mobileRequestHeadersSchema, type MobileRequestHeaders } from './mobileRequestHeaders';
 import { isAutoConnectSuppressed, resumeAutoConnect, suppressAutoConnect } from './mobileAutoConnectGate';
-import { proxyLogin, proxyText } from './mobileProxyLogin';
+import { proxyLogin, proxyResumeOutcome, proxyText } from './mobileProxyLogin';
 import { parseProxyPolicy, proxyPolicy, type ProxyPolicy, type ProxyResult } from './mobileProxyTransport';
 
 const MOBILE_CONNECTIONS_STORAGE_KEY = 'openchamber.mobile.connections.v1';
@@ -1145,8 +1145,7 @@ export const reprobeActiveConnection = async (options?: { fast?: boolean; warm?:
   const superseded = () => instanceChanged() || selectionGeneration !== connectionSelectionGeneration;
   if (active.proxy) {
     const result = await proxyLogin.run({ id: active.id, proxy: active.proxy, expectedServerId: pushServerIdOf(active) ?? undefined }, { current: () => !superseded() });
-    if (superseded() || result.kind === 'stale') return 'proxy-blocked';
-    return result.kind === 'connected' ? 'unchanged' : 'proxy-blocked';
+    return superseded() ? 'unchanged' : proxyResumeOutcome(result, warm);
   }
   const runtimeKey = secureTokenKeyOf(active);
   const token = isCapacitorApp() && active.hasToken ? await readSecureToken(runtimeKey) : active.clientToken;
@@ -1213,7 +1212,6 @@ export const resumeMobileConnection = async (warm: boolean, stillCurrent: () => 
     if (!stillCurrent()) return 'superseded';
     outcome = await reprobeActiveConnection({ fast: delay !== 10000, warm });
     if (!stillCurrent()) return 'superseded';
-    if (warm && outcome === 'proxy-blocked') return 'retained';
     if (outcome !== 'unreachable') return outcome;
   }
   return warm ? 'retained' : outcome;
@@ -1547,7 +1545,7 @@ export const useMobileConnection = (onConnected: () => void): UseMobileConnectio
             clientKind: 'mobile', devicePlatform: mobileDevicePlatform(), dedupeKey: mobileClientDedupeKey() },
         });
         if (!current() || result.kind === 'stale') return;
-        if (result.kind !== 'wrong-password' && result.kind !== 'rate-limited') setPendingConnection(null);
+        if (!['wrong-password', 'rate-limited', 'session-locked', 'client-required'].includes(result.kind)) setPendingConnection(null);
         if (result.kind === 'connected') onConnected();
         else setError(proxyText(locale).result(result.kind));
         return;

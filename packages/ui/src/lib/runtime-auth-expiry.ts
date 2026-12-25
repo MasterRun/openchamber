@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { managedRuntime } from './managed-mobile';
 
 
 export type AuthSessionState = 'ok' | 'expired' | 'reauthenticating';
@@ -60,7 +61,9 @@ const confirmSessionExpired = async (): Promise<void> => {
   probeInFlight = true;
   try {
     const { runtimeFetch } = await import('./runtime-fetch');
+    const managed = managedRuntime();
     const response = await runtimeFetch('/auth/session', { credentials: 'include' });
+    if (managed !== managedRuntime()) return;
     if (response.status === 401) {
       useAuthSessionStore.getState().markExpired();
       return;
@@ -80,7 +83,9 @@ const confirmSessionExpired = async (): Promise<void> => {
 export const observeRuntimeAuthResponse = (url: string, status: number): void => {
   if (status !== 401) return;
   if (useAuthSessionStore.getState().state === 'expired') return;
-  if (!isClassifiablePath(url)) return;
+  const managed = managedRuntime();
+  const path = managed?.matches(url) ? url.slice(managed.baseUrl.length) : url;
+  if (!isClassifiablePath(path)) return;
   const now = Date.now();
   if (now - lastProbeAt < CONFIRM_PROBE_MIN_INTERVAL_MS) return;
   lastProbeAt = now;

@@ -13,6 +13,15 @@ public class RuntimeWebSocketPlugin: CAPPlugin, CAPBridgedPlugin, URLSessionWebS
 
     // All socket state and bridge events run on the main queue.
     private var sockets: [String: URLSessionWebSocketTask] = [:]
+    private var managedLeases: [String: String] = [:]
+    private static weak var managedOwner: RuntimeWebSocketPlugin?
+
+    @MainActor static func retire(_ lease: String) {
+        guard let owner = managedOwner else { return }
+        for (id, value) in owner.managedLeases where value == lease {
+            if let task = owner.sockets[id] { owner.fail(task, id: id) }
+        }
+    }
     private lazy var session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
@@ -50,11 +59,24 @@ public class RuntimeWebSocketPlugin: CAPPlugin, CAPBridgedPlugin, URLSessionWebS
             if !protocols.isEmpty {
                 request.setValue(protocols.joined(separator: ", "), forHTTPHeaderField: "Sec-WebSocket-Protocol")
             }
-            let task = makeRuntimeWebSocketTask(session: self.session, request: request)
-            task.taskDescription = id
-            self.sockets[id] = task
-            task.resume()
-            call.resolve()
+            @MainActor func start(_ outbound: URLRequest?, lease: String? = nil) {
+                guard let outbound, self.sockets[id] == nil else { return call.reject("Socket unavailable") }
+                if let lease {
+                    guard ProxyLoginPlugin.isLocal(self.webView?.url) else { return call.reject("Local app required") }
+                    Self.managedOwner = self
+                    self.managedLeases[id] = lease
+                }
+                let task = makeRuntimeWebSocketTask(session: self.session, request: outbound)
+                task.taskDescription = id
+                self.sockets[id] = task
+                task.resume()
+                call.resolve()
+            }
+            if call.options["managed"] != nil {
+                guard #available(iOS 17.0, *), let binding = call.getObject("managed"), headers.isEmpty,
+                      ProxyLoginPlugin.isLocal(self.webView?.url) else { return call.reject("Invalid managed socket") }
+                ProxyLoginPlugin.socket(binding, request: request) { outbound, lease in start(outbound, lease: lease) }
+            } else { start(request) }
         }
     }
 
@@ -122,7 +144,8 @@ public class RuntimeWebSocketPlugin: CAPPlugin, CAPBridgedPlugin, URLSessionWebS
     private func finish(_ task: URLSessionWebSocketTask, id: String, code: Int, reason: String) {
         guard sockets[id] === task else { return }
         sockets.removeValue(forKey: id)
-        emit(id, "close", ["code": code, "reason": reason])
+        let managed = managedLeases.removeValue(forKey: id) != nil
+        emit(id, "close", ["code": code, "reason": managed ? "" : reason])
     }
 
     private func fail(_ task: URLSessionWebSocketTask, id: String) {

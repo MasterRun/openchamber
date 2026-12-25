@@ -1,3 +1,4 @@
+import { managedRuntime } from './managed-mobile';
 import { getActiveRelayTunnel } from './relay/runtime-tunnel';
 import { buildRuntimeAuthHeaders } from './runtime-auth';
 import { addRuntimeProxyHeaders, fetchBypassingRuntimeBridge, sanitizeHeadersForBrowser } from './runtime-fetch';
@@ -13,8 +14,9 @@ let unsubscribe: (() => void) | undefined;
 async function captureCleanupTransport(expectedRuntimeKey: string): Promise<CleanupTransport> {
   const serviceRoot = getRuntimeUrlResolver().api('/api').replace(/\/api\/?$/, '');
   const relay = getActiveRelayTunnel();
+  const managed = managedRuntime();
   const headers = await buildRuntimeAuthHeaders();
-  if (getRuntimeKey() !== expectedRuntimeKey) throw new Error('Runtime changed while preparing cleanup');
+  if (managed !== managedRuntime() || getRuntimeKey() !== expectedRuntimeKey) throw new Error('Runtime changed while preparing cleanup');
 
   const fetch: typeof globalThis.fetch = async (input, init) => {
     const raw = input instanceof Request ? input.url : String(input);
@@ -23,6 +25,7 @@ async function captureCleanupTransport(expectedRuntimeKey: string): Promise<Clea
     new Headers(sanitizeHeadersForBrowser(init?.headers) ?? init?.headers).forEach((value, key) => merged.set(key, value));
     headers.forEach((value, key) => merged.set(key, value));
     if (relay) return relay.fetch(input, { ...init, headers: merged });
+    if (managed) return managed.send(new Request(input instanceof Request ? new Request(target, input) : target, { ...init, headers: merged }));
     addRuntimeProxyHeaders(target, merged);
     return fetchBypassingRuntimeBridge(input instanceof Request ? new Request(target, input) : target, { ...init, headers: merged });
   };

@@ -79,6 +79,14 @@ describe('proxy login generation', () => {
     expect(calls).toBe(1);
   });
 
+  test('blocked navigation and page failure do not pause the next attempt', async () => {
+    for (const status of ['blocked', 'failed'] as const) {
+      const coordinator = createProxyAuthCoordinator();
+      expect(await coordinator.begin('a').authenticate(async () => ({ status }))).toBe(status);
+      expect(await coordinator.begin('a').authenticate(async () => ({ status: 'returned' }))).toBe('recheck-health');
+    }
+  });
+
   test('cancelling pauses only that instance across automatic selection until manual resumption', async () => {
     const coordinator = createProxyAuthCoordinator();
     const a = coordinator.begin('a');

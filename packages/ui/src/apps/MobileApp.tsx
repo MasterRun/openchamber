@@ -852,7 +852,7 @@ function MobileAppContent({ apis, hasRuntimeEndpoint }: MobileAppProps & { hasRu
       if (providersCount === 0) void loadProviders({ source: 'mobileApp:nativeResume' });
       if (agentsCount === 0) void loadAgents({ source: 'mobileApp:nativeResume' });
     } else if (outcome !== 'unreachable' || !hasReachedCurrentServer()) {
-      if (outcome === 'needs-login' || outcome === 'relay-limit') {
+      if (outcome === 'needs-login' || outcome === 'relay-limit' || outcome === 'proxy-blocked') {
         setAutoConnectNotice({ kind: outcome === 'needs-login' ? 'auth-expired' : outcome, label: getAutoConnectTargetLabel() ?? '' });
       }
       logMobileConnectEvent('resume:disconnect', { reason: outcome });

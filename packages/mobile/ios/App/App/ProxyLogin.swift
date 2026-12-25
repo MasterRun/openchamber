@@ -8,7 +8,7 @@ import WebKit
 public final class ProxyLoginPlugin: CAPPlugin, CAPBridgedPlugin {
     public let identifier = "ProxyLoginPlugin"
     public let jsName = "ProxyLogin"
-    public let pluginMethods: [CAPPluginMethod] = ["open", "cancel", "clear", "request"].map {
+    public let pluginMethods: [CAPPluginMethod] = ["open", "cancel", "clear", "request", "send", "read", "stop", "releaseRuntime"].map {
         CAPPluginMethod(name: $0, returnType: CAPPluginReturnPromise)
     }
 
@@ -16,6 +16,35 @@ public final class ProxyLoginPlugin: CAPPlugin, CAPBridgedPlugin {
         guard let url, url.scheme == "capacitor", url.host == "localhost", url.port == nil,
               url.user == nil, url.password == nil else { return false }
         return ["", "/", "/index.html"].contains(url.path)
+    }
+
+    @available(iOS 17.0, *)
+    @MainActor
+    static func socket(_ options: JSObject, request: URLRequest,
+                       complete: @escaping @MainActor (URLRequest?, String) -> Void) {
+        guard let instance = options["instanceId"] as? String, let lease = options["lease"] as? String,
+              let url = request.url, url.scheme == "wss" else { return complete(nil, "") }
+        let key = "ProxyLogin." + digest(instance)
+        let raw = "https:" + url.absoluteString.dropFirst(4)
+        guard let runtime = LoginRequest.ready[key], runtime.lease == lease,
+              let destination = runtime.base.service(raw), LoginPage(String(raw.prefix { $0 != "?" })) != runtime.login else {
+            return complete(nil, "")
+        }
+        runtime.store.data.httpCookieStore.getAllCookies { cookies in
+            guard LoginRequest.ready[key]?.lease == lease,
+                  let jar = URLSessionConfiguration.ephemeral.httpCookieStorage else { return complete(nil, "") }
+            for cookie in cookies { jar.setCookie(cookie) }
+            var outbound = request
+            for (name, value) in HTTPCookie.requestHeaderFields(with: jar.cookies(for: destination) ?? []) {
+                outbound.setValue(value, forHTTPHeaderField: name)
+            }
+            do {
+                if let token = try runtime.store.credential() {
+                    outbound.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+                } else if runtime.requiresToken { return complete(nil, "") }
+            } catch { return complete(nil, "") }
+            complete(outbound, lease)
+        }
     }
 
     private func performLoginCall(_ call: CAPPluginCall, action: @escaping @MainActor (String) -> Void) {
@@ -68,27 +97,50 @@ public final class ProxyLoginPlugin: CAPPlugin, CAPBridgedPlugin {
             guard LoginRequest.active[key] == nil, LoginWindow.active?.key != key else {
                 return call.reject("Operation in progress", "BUSY")
             }
-            // A WebKit navigation delegate is not a pre-send HTTP redirect veto.
-            // Never construct a password request, even if the caller tries it directly.
-            if call.getString("phase") == "password" {
-                return call.reject("Managed writes unavailable", "UNAVAILABLE")
-            }
             guard let login = LoginPage(call.getString("loginUrl")),
                   let base = LoginPage(call.getString("baseUrl")), login.isLogin(for: base),
-                  let phase = call.getString("phase"), ["health", "session"].contains(phase),
-                  call.options["body"] == nil,
+                  let phase = call.getString("phase"), ["health", "session", "password"].contains(phase),
+                  (phase == "password") == (call.options["body"] != nil),
                   let endpoint = base.endpoint(phase) else {
                 return call.reject("Invalid request", "INVALID_ARGUMENT")
             }
             guard let store = LoginStore.acquire(key, login: login, target: base) else {
                 return call.reject("Storage unavailable", "UNAVAILABLE")
             }
-            guard phase != "session" || store.hasNoClientCredential else {
-                return call.reject("Managed authentication unavailable", "UNAVAILABLE")
-            }
-            let task = LoginRequest(key: key, store: store, call: call, phase: phase, login: login, endpoint: endpoint)
+            let task = LoginRequest(key: key, store: store, call: call, phase: phase, login: login, base: base, endpoint: endpoint.url)
             LoginRequest.active[key] = task
             task.start(owner: self.webView)
+        }
+    }
+
+    @objc func send(_ call: CAPPluginCall) {
+        performLoginCall(call) { key in
+            if #available(iOS 17.0, *) { LoginRequest.send(key, call, owner: self.webView) }
+        }
+    }
+
+    @objc func read(_ call: CAPPluginCall) {
+        performLoginCall(call) { key in
+            guard #available(iOS 17.0, *), let task = LoginRequest.stream(key, call) else {
+                return call.reject("Stream closed")
+            }
+            task.read(call)
+        }
+    }
+
+    @objc func stop(_ call: CAPPluginCall) {
+        performLoginCall(call) { key in
+            if #available(iOS 17.0, *) { LoginRequest.stream(key, call)?.cancel() }
+            call.resolve()
+        }
+    }
+
+    @objc func releaseRuntime(_ call: CAPPluginCall) {
+        performLoginCall(call) { key in
+            if #available(iOS 17.0, *), let lease = call.getString("lease"), LoginRequest.ready[key]?.lease == lease {
+                LoginRequest.retire(key)
+            }
+            call.resolve()
         }
     }
 
@@ -158,23 +210,43 @@ private struct LoginPage: Equatable {
         return Self(base + (phase == "health" ? "/health" : "/auth/session"))
     }
 
+    func service(_ raw: String) -> URL? {
+        guard let parts = URLComponents(string: raw), let destination = parts.url,
+              destination.absoluteString == raw, parts.fragment == nil,
+              let page = Self(String(raw.prefix { $0 != "?" })), page.origin == origin else { return nil }
+        let prefix = path.hasSuffix("/") ? String(path.dropLast()) : path
+        guard page.path.hasPrefix(prefix + "/api/"),
+              !page.path.lowercased().hasPrefix(prefix.lowercased() + "/api/client-auth/") else { return nil }
+        return destination
+    }
+
     func isLogin(for base: Self) -> Bool {
         guard path != "/", url.query == nil, base.url.query == nil,
               let health = base.endpoint("health"), let session = base.endpoint("session") else { return false }
         let route = path.hasSuffix("/") ? String(path.dropLast()) : path
+        guard !["/totp", "/continue"].contains(route),
+              !(origin == base.origin && ["/totp", "/continue"].contains(base.path)) else { return false }
         return ![base, health, session].contains { $0.origin == origin && $0.path == route }
+    }
+
+    func permits(_ page: Self, target: Self, started: Bool) -> Bool {
+        guard page.origin == origin, page.hasSafeQuery(for: target) else { return false }
+        return page == self || (started && ["/totp", "/continue"].contains(page.path))
     }
 
     func entry(for target: Self) -> Self? {
         var parts = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        parts?.queryItems = [URLQueryItem(name: "redirect_uri", value: target.publicURL)]
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        guard let encoded = target.publicURL.addingPercentEncoding(withAllowedCharacters: allowed) else { return nil }
+        parts?.percentEncodedQuery = "redirect_uri=" + encoded
         return Self(parts?.string)
     }
 
     // Tinyauth may carry the configured return endpoint in redirect_uri.
     // Do not accept unrelated parameters or redirect chains.
     func hasSafeQuery(for target: Self) -> Bool {
-        guard url.query != nil else { return true }
+        guard url.query != nil else { return false }
         guard let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
               items.count == 1, items[0].name == "redirect_uri",
               let destination = LoginPage(items[0].value) else { return false }
@@ -194,10 +266,30 @@ private struct LoginStore {
          kSecAttrAccount as String: id.uuidString]
     }
 
-    // Do not read or forward an existing credential through WebKit, or silently
-    // downgrade an authenticated request to an anonymous one.
-    var hasNoClientCredential: Bool {
-        SecItemCopyMatching(query as CFDictionary, nil) == errSecItemNotFound
+    func credential() throws -> String? {
+        var attributes = query
+        attributes[kSecReturnData as String] = true
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(attributes as CFDictionary, &item)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let bytes = item as? Data, let value = String(data: bytes, encoding: .utf8),
+              Self.valid(value) else { throw URLError(.userAuthenticationRequired) }
+        return value
+    }
+
+    static func valid(_ value: String) -> Bool {
+        value.range(of: "^oc_client_[A-Za-z0-9_-]{43}$", options: .regularExpression) != nil && value.utf8.count == 53
+    }
+
+    func save(_ value: String) -> Bool {
+        guard Self.valid(value) else { return false }
+        let changes: [String: Any] = [kSecValueData as String: Data(value.utf8),
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
+        let status = SecItemUpdate(query as CFDictionary, changes as CFDictionary)
+        if status == errSecItemNotFound {
+            return SecItemAdd(query.merging(changes) { _, new in new } as CFDictionary, nil) == errSecSuccess
+        }
+        return status == errSecSuccess
     }
 
     // Only an opaque identifier and binding digest survive a restart. Never reuse
@@ -222,6 +314,7 @@ private struct LoginStore {
     }
 
     static func clear(_ key: String, completion: @escaping @MainActor (Bool) -> Void) {
+        LoginRequest.retire(key)
         let defaults = UserDefaults.standard
         guard let record = defaults.dictionary(forKey: key) else { return completion(true) }
         guard let value = record["id"] as? String, let id = UUID(uuidString: value) else {
@@ -240,138 +333,299 @@ private struct LoginStore {
     }
 }
 
-// Best-effort GET probes only. WebArchive is not a documented HTTP response
-// format. Unexpected representations must fail closed and cannot enable runtime.
+// The delegate runs on OperationQueue.main. Never follow a redirect, including
+// 307/308 on a password submission. Each task owns an ephemeral cookie jar.
 @available(iOS 17.0, *)
 @MainActor
-private final class LoginRequest: NSObject, WKNavigationDelegate {
+private final class LoginRequest: NSObject, @preconcurrency URLSessionDataDelegate {
+    struct Runtime {
+        let lease: String
+        let store: LoginStore
+        let login: LoginPage
+        let base: LoginPage
+        let requiresToken: Bool
+    }
+    static var ready: [String: Runtime] = [:]
+    private static var streams: [String: LoginRequest] = [:]
+    private static var verified = Set<UUID>()
+    private static var locked = Set<UUID>()
     static var active: [String: LoginRequest] = [:]
     private let key: String
     private let store: LoginStore
     private let call: CAPPluginCall
     private let phase: String
     private let login: LoginPage
-    private let endpoint: LoginPage
-    private var browser: WKWebView?
+    private let base: LoginPage
+    private let endpoint: URL
+    private let streamId: String?
+    private var session: URLSession?
+    private var task: URLSessionDataTask?
+    private var reader: CAPPluginCall?
+    private var headersSent = false
+    private var paused = false
+    private var ended = false
+    private var bytes = Data()
+    private var tokenAttached = false
     private var ownerObservation: NSKeyValueObservation?
-    private var started = false
     private var response: [String: Any]?
-    private var current: Bool { Self.active[key] === self }
+    private var current: Bool {
+        if let streamId { return Self.streams[streamId] === self }
+        return Self.active[key] === self
+    }
 
-    init(key: String, store: LoginStore, call: CAPPluginCall, phase: String, login: LoginPage, endpoint: LoginPage) {
+    init(key: String, store: LoginStore, call: CAPPluginCall, phase: String, login: LoginPage, base: LoginPage, endpoint: URL, streamId: String? = nil) {
         self.key = key
         self.store = store
         self.call = call
         self.phase = phase
         self.login = login
+        self.base = base
+        self.streamId = streamId
         self.endpoint = endpoint
     }
 
+    static func retire(_ key: String) {
+        if let runtime = ready.removeValue(forKey: key) { RuntimeWebSocketPlugin.retire(runtime.lease) }
+        for stream in streams.values.filter({ $0.key == key }) { stream.cancel() }
+    }
+
+    static func stream(_ key: String, _ call: CAPPluginCall) -> LoginRequest? {
+        guard let id = call.getString("id"), let request = streams[id], request.key == key,
+              let lease = call.getString("lease"), ready[key]?.lease == lease else { return nil }
+        return request
+    }
+
+    static func send(_ key: String, _ call: CAPPluginCall, owner: WKWebView?) {
+        guard let runtime = ready[key], runtime.lease == call.getString("lease"),
+              let id = call.getString("id"), UUID(uuidString: id) != nil, streams[id] == nil,
+              let raw = call.getString("url") else {
+            return call.reject("Invalid runtime request")
+        }
+        let metadata = ["health", "session"].first { runtime.base.endpoint($0)?.publicURL == raw }
+        guard metadata == nil || call.getString("method") == "GET",
+              let url = metadata.flatMap({ runtime.base.endpoint($0)?.url }) ?? runtime.base.service(raw),
+              LoginPage(String(raw.prefix { $0 != "?" })) != runtime.login else { return call.reject("Invalid runtime endpoint") }
+        let request = LoginRequest(key: key, store: runtime.store, call: call, phase: metadata ?? "runtime",
+                                   login: runtime.login, base: runtime.base, endpoint: url, streamId: id)
+        streams[id] = request
+        request.start(owner: owner)
+    }
+
     func start(owner: WKWebView?) {
-        var request = URLRequest(url: endpoint.url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
+        if streamId == nil, phase == "health" {
+            Self.verified.remove(store.id)
+            Self.locked.remove(store.id)
+        } else if streamId == nil, !Self.verified.contains(store.id) { return finish(nil) }
+        var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: streamId == nil ? 14 : 90)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
         request.httpMethod = "GET"
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = store.data
-        config.defaultWebpagePreferences.allowsContentJavaScript = false
-        let page = WKWebView(frame: .zero, configuration: config)
-        page.navigationDelegate = self
-        browser = page
+        request.setValue("capacitor://localhost", forHTTPHeaderField: "Origin")
+        if phase == "password" {
+            guard Self.locked.remove(store.id) != nil, let body = call.getObject("body"),
+                  let password = body["password"] as? String, !password.isEmpty, password.utf8.count <= 32768,
+                  let dedupe = body["dedupeKey"] as? String, !dedupe.isEmpty, dedupe.utf8.count <= 256 else { return finish(nil) }
+            let payload: [String: Any] = ["password": password, "trustDevice": true, "issueClientToken": true,
+                "clientLabel": "OpenChamber Mobile", "clientKind": "mobile", "devicePlatform": "ios",
+                "dedupeKey": digest(store.id.uuidString + dedupe)]
+            guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return finish(nil) }
+            request.httpMethod = "POST"
+            request.httpBody = data
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        } else if phase == "runtime" {
+            guard let method = call.getString("method"), ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"].contains(method),
+                  let headers = call.getObject("headers") else { return finish(nil) }
+            request.httpMethod = method
+            for (name, raw) in headers {
+                guard let value = raw as? String, !value.contains("\r"), !value.contains("\n") else { return finish(nil) }
+                if ["accept", "content-type", "range", "if-none-match", "if-match", "last-event-id", "x-requested-with",
+                    "x-opencode-directory", "x-opencode-directory-encoding", "x-openchamber-surface", "x-openchamber-provider",
+                    "x-openchamber-model", "x-openchamber-part-shells", "x-openchamber-settings-global",
+                    "x-openchamber-roots-only", "x-openchamber-machine-head",
+                    "accept-language", "if-modified-since", "if-unmodified-since", "if-range", "cache-control"].contains(name.lowercased()) {
+                    request.setValue(value, forHTTPHeaderField: name)
+                }
+            }
+            if let encoded = call.getString("body") {
+                guard method != "GET", method != "HEAD", let body = Data(base64Encoded: encoded) else { return finish(nil) }
+                request.httpBody = body
+            }
+        }
+        if phase == "session" || phase == "runtime" {
+            do {
+                if let token = try store.credential() {
+                    request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+                    tokenAttached = true
+                } else if phase == "runtime", Self.ready[key]?.requiresToken == true { return finish(nil) }
+            } catch { return finish(nil) }
+        }
         ownerObservation = owner?.observe(\.url, options: [.new]) { [weak self] _, change in
             guard !ProxyLoginPlugin.isLocal(change.newValue ?? nil) else { return }
             DispatchQueue.main.async { self?.cancel() }
         }
         NotificationCenter.default.addObserver(self, selector: #selector(cancel),
                                                name: UIScene.didDisconnectNotification, object: nil)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in self?.finish(nil) }
-        if page.load(request) == nil { finish(nil) }
+        let outbound = request
+        store.data.httpCookieStore.getAllCookies { [weak self] cookies in
+            guard let self, self.current else { return }
+            let config = URLSessionConfiguration.ephemeral
+            config.urlCredentialStorage = nil
+            config.urlCache = nil
+            // Let Foundation enforce domain, path, Secure and expiry. Never
+            // copy business response cookies back into the login browser.
+            guard let jar = config.httpCookieStorage else { return self.finish(nil) }
+            for cookie in cookies { jar.setCookie(cookie) }
+            let session = URLSession(configuration: config, delegate: self, delegateQueue: .main)
+            self.session = session
+            let task = session.dataTask(with: outbound)
+            self.task = task
+            task.resume()
+        }
     }
 
     @objc func cancel() { finish(nil, cancelled: true) }
 
     private func finish(_ result: [String: Any]?, cancelled: Bool = false) {
         guard current else { return }
-        Self.active[key] = nil
+        if let streamId { Self.streams[streamId] = nil } else { Self.active[key] = nil }
         ownerObservation = nil
         NotificationCenter.default.removeObserver(self)
-        browser?.stopLoading()
-        browser?.navigationDelegate = nil
-        browser = nil
-        guard var result else {
+        session?.invalidateAndCancel()
+        session = nil
+        task = nil
+        if headersSent {
+            if let result { reader?.resolve(result) } else { reader?.reject("Stream closed") }
+            reader = nil
+            return
+        }
+        guard let result else {
             return call.reject("Managed request stopped", cancelled ? "CANCELLED" : "UNAVAILABLE")
         }
-        result["runtimeReady"] = false
         call.resolve(result)
     }
 
-    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
-                 decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
-        guard current, action.targetFrame?.isMainFrame == true, !action.shouldPerformDownload,
-              let page = LoginPage(action.request.url?.absoluteString) else {
-            decisionHandler(.cancel)
-            return finish(nil)
-        }
-        if !started, page == endpoint, page.url.query == nil,
-           action.request.httpMethod == "GET" {
-            started = true
-            return decisionHandler(.allow)
-        }
-        decisionHandler(.cancel)
-        // WebKit exposes the redirect destination but not its HTTP status. Map
-        // only a known login destination to the classifier's redirect signal.
-        guard started, page == login else { return finish(nil) }
-        finish(["url": endpoint.publicURL, "status": 302, "location": login.publicURL])
+    func read(_ call: CAPPluginCall) {
+        guard headersSent, reader == nil else { return call.reject("Invalid stream state") }
+        reader = call
+        drain()
     }
 
-    func webView(_ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge,
-                 completionHandler: @escaping @MainActor @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+    private func drain() {
+        if let reader, !bytes.isEmpty {
+            let chunk = bytes.prefix(65536)
+            bytes.removeFirst(chunk.count)
+            self.reader = nil
+            reader.resolve(["chunk": chunk.base64EncodedString()])
+        }
+        if ended {
+            if bytes.isEmpty && reader != nil { finish(["done": true]) }
+        } else if !paused && bytes.count > 262144 {
+            paused = true
+            task?.suspend()
+        } else if paused && bytes.count < 131072 {
+            paused = false
+            task?.resume()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
         let trust = challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust
         completionHandler(trust ? .performDefaultHandling : .cancelAuthenticationChallenge, nil)
     }
 
-    func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
-                 decisionHandler: @escaping @MainActor @Sendable (WKNavigationResponsePolicy) -> Void) {
-        guard current, started, response == nil, navigationResponse.isForMainFrame,
-              let http = navigationResponse.response as? HTTPURLResponse, http.url == endpoint.url else {
-            decisionHandler(.cancel)
-            return finish(nil)
-        }
-        var result: [String: Any] = ["url": endpoint.publicURL, "status": http.statusCode]
-        if let delay = http.value(forHTTPHeaderField: "Retry-After"), delay.utf8.count <= 9,
-           !delay.isEmpty, delay.utf8.allSatisfy({ (48...57).contains($0) }) { result["retryAfter"] = delay }
-        guard http.mimeType?.lowercased() == "application/json", navigationResponse.canShowMIMEType,
-              http.value(forHTTPHeaderField: "Content-Disposition") == nil,
-              http.expectedContentLength <= 524288 else {
-            decisionHandler(.cancel)
-            return finish(result)
-        }
-        result["contentType"] = "application/json"
-        response = result
-        decisionHandler(.allow)
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
     }
 
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        guard current, response != nil, webView.url == endpoint.url else { return finish(nil) }
-        webView.createWebArchiveData { [weak self] archive in
-            guard let self, self.current else { return }
-            guard var result = self.response, let data = try? archive.get(), data.count <= 1048576,
-                  let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
-                  let main = plist["WebMainResource"] as? [String: Any],
-                  (main["WebResourceMIMEType"] as? String)?.lowercased() == "application/json",
-                  main["WebResourceURL"] as? String == self.endpoint.publicURL,
-                  let bytes = main["WebResourceData"] as? Data, bytes.count <= 524288,
-                  let json = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
-                  let safe = self.classification(json, status: result["status"] as? Int) else {
-                return self.finish(nil)
-            }
-            result["json"] = safe
-            self.finish(result)
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+        guard current, let http = response as? HTTPURLResponse, http.url == endpoint else {
+            completionHandler(.cancel)
+            return finish(nil)
         }
+        var result: [String: Any] = ["url": endpoint.absoluteString, "status": http.statusCode]
+        if (300...399).contains(http.statusCode), http.statusCode != 304 {
+            completionHandler(.cancel)
+            guard [301,302,303,307,308].contains(http.statusCode), let location = http.value(forHTTPHeaderField: "Location"),
+                  LoginPage(URL(string: location, relativeTo: endpoint)?.absoluteURL.absoluteString) == login else { return finish(nil) }
+            if streamId != nil {
+                finish(["expired": true])
+                return Self.retire(key)
+            }
+            result["location"] = login.publicURL
+            return finish(result)
+        }
+        if phase == "runtime" {
+            var headers: [String: String] = [:]
+            for field in ["Content-Type", "Content-Range", "ETag", "Retry-After", "Last-Modified", "Accept-Ranges",
+                          "Content-Disposition", "Link", "X-Next-Cursor", "X-Total-Count", "Cache-Control", "X-OpenChamber-Error"] {
+                headers[field] = http.value(forHTTPHeaderField: field)
+            }
+            headersSent = true
+            call.resolve(["status": http.statusCode, "headers": headers])
+            return completionHandler(.allow)
+        }
+        if let delay = http.value(forHTTPHeaderField: "Retry-After"), delay.utf8.count <= 9,
+           !delay.isEmpty, delay.utf8.allSatisfy({ (48...57).contains($0) }) { result["retryAfter"] = delay }
+        guard http.mimeType?.lowercased() == "application/json",
+              http.value(forHTTPHeaderField: "Content-Disposition") == nil,
+              http.expectedContentLength <= 524288 else {
+            completionHandler(.cancel)
+            return finish(streamId == nil ? result : nil)
+        }
+        result["contentType"] = "application/json"
+        self.response = result
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard current, bytes.count + data.count <= (headersSent ? 8388608 : 524288) else { return finish(nil) }
+        bytes.append(data)
+        if headersSent { drain() }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard current, error == nil else { return finish(nil) }
+        if headersSent { ended = true; return drain() }
+        guard var result = response, let status = result["status"] as? Int,
+              let json = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+              let safe = classification(json, status: status) else { return finish(nil) }
+        if streamId != nil { return finish(["status": status, "json": safe]) }
+        if phase == "health", status == 200, safe["status"] != nil, safe["runtime"] != nil, safe["openchamberVersion"] != nil,
+           call.getString("expectedServerId") == nil || call.getString("expectedServerId") == safe["serverId"] as? String {
+            Self.verified.insert(store.id)
+        } else if phase == "password", status == 200, safe["authenticated"] as? Bool == true {
+            guard let value = json["clientToken"] as? String, store.save(value) else { return finish(nil) }
+        } else if phase == "session" {
+            Self.locked.remove(store.id)
+            let authenticated = safe["authenticated"] as? Bool
+            let locked = safe["locked"] as? Bool == true
+            let client = safe["scope"] as? String == "client" && tokenAttached
+            let disabled = safe["scope"] == nil && safe["disabled"] as? Bool == true
+            if safe["tunnelLocked"] as? Bool != true {
+                if status == 200, authenticated == true, !locked, safe["clientAuthRequired"] as? Bool != true, client || disabled {
+                    let lease = Self.ready[key]?.lease ?? UUID().uuidString
+                    Self.ready[key] = Runtime(lease: lease, store: store, login: login, base: base, requiresToken: client)
+                    result["runtimeReady"] = true
+                    result["lease"] = lease
+                } else if (status == 401 && authenticated == false && locked) ||
+                          (status == 200 && authenticated == true && !locked && safe["scope"] == nil) {
+                    Self.retire(key)
+                    Self.locked.insert(store.id)
+                }
+            }
+        }
+        result["json"] = safe
+        finish(result)
     }
 
     private func classification(_ json: [String: Any], status: Int?) -> [String: Any]? {
         var safe: [String: Any] = [:]
+        if phase == "password", status == 401, json["error"] as? String == "Invalid credentials" {
+            safe["error"] = "Invalid credentials"
+        }
         if status == 429 {
             if let delay = json["retryAfter"] as? NSNumber, CFGetTypeID(delay) != CFBooleanGetTypeID(),
                (1...999999999).contains(delay.intValue), delay.doubleValue == Double(delay.intValue) {
@@ -382,7 +636,15 @@ private final class LoginRequest: NSObject, WKNavigationDelegate {
             for field in ["runtime", "openchamberVersion", "serverId"] where json[field] != nil {
                 guard let value = json[field] as? String, !value.isEmpty, value.utf8.count <= 128,
                       value.range(of: "[^A-Za-z0-9._:+-]", options: .regularExpression) == nil else { return nil }
-                safe[field] = field == "serverId" ? value : "present"
+                safe[field] = value
+            }
+            for field in ["openCodeRunning", "isOpenCodeReady"] {
+                if let value = json[field] as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID() {
+                    safe[field] = value.boolValue
+                }
+            }
+            if json["opencodeBinarySource"] as? String == "shared-service" {
+                safe["opencodeBinarySource"] = "shared-service"
             }
         } else {
             for field in ["authenticated", "locked", "tunnelLocked", "clientAuthRequired", "disabled"] where json[field] != nil {
@@ -394,13 +656,11 @@ private final class LoginRequest: NSObject, WKNavigationDelegate {
         return safe
     }
 
-    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { finish(nil) }
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { finish(nil) }
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { finish(nil) }
 }
 
 @available(iOS 17.0, *)
 private final class LoginWindow: UIViewController, WKNavigationDelegate, WKUIDelegate {
+    private var started = false
     static var active: LoginWindow?
     let key: String
     private let store: LoginStore
@@ -444,7 +704,7 @@ private final class LoginWindow: UIViewController, WKNavigationDelegate, WKUIDel
         page.allowsLinkPreview = false
         browser = page
         view = page
-        NotificationCenter.default.addObserver(self, selector: #selector(close),
+        NotificationCenter.default.addObserver(self, selector: #selector(disconnected),
                                                name: UIScene.didDisconnectNotification, object: nil)
         if page.load(URLRequest(url: login.url)) == nil { finish() }
     }
@@ -454,13 +714,14 @@ private final class LoginWindow: UIViewController, WKNavigationDelegate, WKUIDel
         if navigationController?.presentingViewController == nil { finish() }
     }
 
-    @objc private func close() { finish() }
+    @objc private func close() { finish("cancelled") }
+    @objc private func disconnected() { finish() }
 
     static func cancel(_ key: String) {
-        if active?.key == key { active?.finish() }
+        if active?.key == key { active?.finish("cancelled") }
     }
 
-    func finish(returned: Bool = false) {
+    func finish(_ status: String = "failed") {
         guard Self.active === self else { return }
         Self.active = nil
         ownerObservation = nil
@@ -471,23 +732,27 @@ private final class LoginWindow: UIViewController, WKNavigationDelegate, WKUIDel
         if browser != nil { view = UIView() }
         browser = nil
         navigationController?.dismiss(animated: false)
-        call.resolve(["status": returned ? "returned" : "cancelled"])
+        call.resolve(["status": status])
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
-        guard Self.active === self, action.targetFrame?.isMainFrame == true,
-              action.sourceFrame.isMainFrame, !action.shouldPerformDownload else {
+        guard Self.active === self, action.targetFrame?.isMainFrame == true else {
             return decisionHandler(.cancel)
+        }
+        guard action.sourceFrame.isMainFrame, !action.shouldPerformDownload else {
+            decisionHandler(.cancel)
+            return finish("blocked")
         }
         let page = LoginPage(action.request.url?.absoluteString)
         let method = action.request.httpMethod
-        if let page, page == login, page.hasSafeQuery(for: target), method == "GET" {
+        if let page, login.permits(page, target: target, started: started), method == "GET" {
+            started = true
             return decisionHandler(.allow)
         }
         // Never load the business page or treat a navigation as authentication.
         decisionHandler(.cancel)
-        finish(returned: page == target && method == "GET" && action.request.url?.query == nil)
+        finish(started && page == target && method == "GET" && action.request.url?.query == nil ? "returned" : "blocked")
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
@@ -495,12 +760,13 @@ private final class LoginWindow: UIViewController, WKNavigationDelegate, WKUIDel
         guard Self.active === self, response.isForMainFrame, response.canShowMIMEType,
               let http = response.response as? HTTPURLResponse, http.mimeType?.lowercased() == "text/html",
               http.value(forHTTPHeaderField: "Content-Disposition") == nil,
-              let page = LoginPage(http.url?.absoluteString), page == login,
-              page.hasSafeQuery(for: target) else {
+              let page = LoginPage(http.url?.absoluteString), started,
+              login.permits(page, target: target, started: started) else {
             decisionHandler(.cancel)
-            if response.isForMainFrame { finish() }
+            if response.isForMainFrame { finish("blocked") }
             return
         }
+        guard http.statusCode == 200 else { decisionHandler(.cancel); return finish() }
         decisionHandler(.allow)
     }
 

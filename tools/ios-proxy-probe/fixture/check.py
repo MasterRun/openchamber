@@ -1,4 +1,4 @@
-"""Run with Python 3.11+ and OpenSSL. No DNS, proxy, system trust or redirect handling."""
+"""Run with Python 3.11+, OpenSSL and Node. No DNS, proxy or system trust."""
 
 import json
 import socket
@@ -10,6 +10,7 @@ import time
 from http.client import HTTPSConnection
 from http.cookiejar import CookieJar
 from pathlib import Path
+from urllib.parse import urlencode
 from urllib.request import Request
 
 from fixture import origins, serve
@@ -24,6 +25,60 @@ def unused_port():
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         return sock.getsockname()[1]
+
+
+def check_tinyauth(request, login, app):
+    global stage
+    entry = app + '/fixture/page'
+    query = '?' + urlencode({'redirect_uri': entry})
+    stage = 'Tinyauth out-of-order documents'
+    request(login, '/totp' + query, 403)
+    request(login, '/continue' + query, 403)
+    path = '/login' + query
+    for screen, api, destination in (('/login', '/api/user/login', '/totp'),
+                                     ('/totp', '/api/user/totp', '/continue'),
+                                     ('/continue', None, None)):
+        stage = 'Tinyauth invalid targets on ' + screen
+        for bad in ('', query + '&redirect_uri=', query + '&redirect_uri=https%3A%2F%2Fother.test',
+                    '?' + urlencode({'redirect_uri': entry.replace('https:', 'http:')}),
+                    '?' + urlencode({'redirect_uri': 'https://app.oc.test/fixture/page'}),
+                    '?' + urlencode({'redirect_uri': 'https://other.oc.test/fixture/page'}),
+                    '?' + urlencode({'redirect_uri': app + '/fixture/sink'})):
+            check(not request(login, screen + bad, 400))
+        stage = 'Tinyauth document ' + screen
+        html = request(login, path).decode()
+        check(html.count('<script>') == 1)
+        script = html.split('<script>')[1].split('</script>')[0]
+        with subprocess.Popen(['node', Path(__file__).with_name('screen.mjs')], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding='utf-8') as child:
+            try:
+                print(json.dumps([path, script]), file=child.stdin, flush=True)
+                if api:
+                    stage = 'Tinyauth fetch ' + api
+                    route, options = json.loads(child.stdout.readline())
+                    check(route == api and options['method'] == 'POST' and options['redirect'] == 'error')
+                    check(options['headers'] == {'Content-Type': 'application/json'})
+                    stage = 'Tinyauth response ' + api
+                    result = request(login, route, 200, options['body'].encode(), {'Origin': login, **options['headers']})
+                    if screen == '/login':
+                        check(result['totpPending'] is True)
+                        request(login, '/continue' + query, 403)
+                    print(json.dumps(result), file=child.stdin, flush=True)
+                stage = 'Tinyauth navigation ' + screen
+                child.stdin.close()
+                calls = json.loads(child.stdout.readline())
+                check(child.wait(timeout=5) == 0)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+        if destination:
+            check(calls == [['replace', destination + query]])
+        else:
+            check(calls == [['assign', entry]])
+        path = calls[0][1]
+    stage = 'Tinyauth business return'
+    check(b'Business probe' in request(app, path.removeprefix(app)))
+    print('PASS Tinyauth login -> /totp -> /continue -> exact app entry; invalid targets rejected')
 
 
 def verify(directory):
@@ -53,7 +108,7 @@ def verify(directory):
 
     def request(site, path, status=200, data=None, headers=None):
         check(site in (login, app))
-        req = Request(site + '/fixture/' + path, data, headers or {})
+        req = Request(site + (path if path.startswith('/') else '/fixture/' + path), data, headers or {})
         jar.add_cookie_header(req)
         conn = HTTPSConnection(req.host, context=tls, timeout=5)
         try:
@@ -66,6 +121,8 @@ def verify(directory):
                     if status in (301, 302, 303, 307, 308):
                         target = 'return' if site == login else 'sink'
                         check(response.getheader('Location') == app + '/fixture/' + target)
+                    else:
+                        check(response.getheader('Location') is None)
                     if path == 'events':
                         check(response.getheader('Content-Type') == 'text/event-stream')
                         check(response.readline() == b'data: first\n' and response.readline() == b'\n')
@@ -121,6 +178,8 @@ def verify(directory):
         request(app, 'sink', 204, b'oc-ios-v1', plain)
         check(request(app, 'counts') == dict(writes=before['writes'], sinks=before['sinks'] + 2))
         print('PASS independent GET and POST sink control')
+        jar = CookieJar()
+        check_tinyauth(request, login, app)
 
 
 if __name__ == '__main__':

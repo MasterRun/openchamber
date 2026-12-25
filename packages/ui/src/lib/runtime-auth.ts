@@ -1,3 +1,4 @@
+import { managedRuntime } from './managed-mobile';
 import { getActiveRelayTunnel } from '@/lib/relay/runtime-tunnel';
 import { afterDelay } from '@/lib/timing/afterDelay';
 import { z } from 'zod';
@@ -281,6 +282,7 @@ const readValidLocalRuntimeUrlAuthTokenSync = (localOrigin: string): string => {
 };
 
 export const getRuntimeUrlAuthTokenSync = (): string => {
+  if (managedRuntime()) return '';
   const token = readValidRuntimeUrlAuthTokenSync();
   if (!token && (getRuntimeBearerTokenSync() || typeof window !== 'undefined')) {
     void refreshRuntimeUrlAuthToken().catch(() => {});
@@ -624,6 +626,7 @@ export const refreshRuntimeUrlAuthToken = async (
   apiBaseUrl?: string | null,
   options?: { signal?: AbortSignal },
 ): Promise<string> => {
+  if (managedRuntime()) return '';
   const callerSignal = options?.signal;
   if (callerSignal?.aborted) {
     throw createCallerAbortError();
@@ -682,7 +685,7 @@ const clearUrlAuthRefreshTimer = (): void => {
 
 const scheduleUrlAuthRefresh = (): void => {
   clearUrlAuthRefreshTimer();
-  if (urlAuthConsumerCount <= 0 || typeof window === 'undefined') return;
+  if (managedRuntime() || urlAuthConsumerCount <= 0 || typeof window === 'undefined') return;
 
   const refreshAt = runtimeUrlAuthTokenExpiresAt - URL_AUTH_REFRESH_SKEW_MS - URL_AUTH_PROACTIVE_BUFFER_MS;
   const delay = runtimeUrlAuthTokenExpiresAt > 0 ? Math.max(0, refreshAt - Date.now()) : 0;
