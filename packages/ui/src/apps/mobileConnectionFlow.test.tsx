@@ -9,7 +9,8 @@ import { getRuntimeExtraHeadersSync } from '@/lib/runtime-auth';
 import { adoptRelayTunnel } from '@/lib/relay/runtime-tunnel';
 import type { RelayTunnelClient } from '@/lib/relay/tunnel-client';
 import { switchRuntimeEndpoint } from '@/lib/runtime-switch';
-import { findSavedConnectionByInstanceId, loadMobileConnectionHeaders, useMobileConnection } from './mobileConnections';
+import { autoConnectLastInstance, findSavedConnectionByInstanceId, loadMobileConnectionHeaders, readConnections, useMobileConnection } from './mobileConnections';
+import { proxyLogin } from './mobileProxyLogin';
 
 const installDom = () => {
   const dom = new Window({ url: 'http://localhost' });
@@ -65,6 +66,37 @@ const mountConnectionHarness = async (answer: (url: string, method: string, head
   };
   return { connection, requests, state, unmount };
 };
+
+test('managed connection persists only policy and routes manual, password, cold resume and deletion away from direct HTTP', async () => {
+  const { connection, requests, state, unmount } = await mountConnectionHarness(() => Response.error());
+  const run = spyOn(proxyLogin, 'run').mockResolvedValueOnce({ kind: 'session-locked', serverId: 'managed' })
+    .mockResolvedValue({ kind: 'runtime-unavailable', serverId: 'managed' });
+  const clear = spyOn(proxyLogin, 'clear').mockResolvedValue(undefined);
+  try {
+    const url = 'https://app.example/oc';
+    const loginUrl = 'https://id.example/login';
+    await act(async () => connection().connect({ url, proxyLoginUrl: loginUrl }));
+    const saved = readConnections()[0];
+    expect(saved.proxy).toEqual({ kind: 'tinyauth', baseUrl: url, loginUrl });
+    expect(saved.serverId).toBe('managed');
+    expect(connection().pendingConnection?.id).toBe(saved.id);
+    await act(async () => connection().submitPassword('fixture'));
+    expect(run.mock.calls[1][0].expectedServerId).toBe('managed');
+    expect(run.mock.calls[1][1]?.body?.issueClientToken).toBe(true);
+    expect(connection().error).toBeTruthy();
+    expect(JSON.stringify(readConnections())).not.toContain('fixture');
+    expect((await autoConnectLastInstance()).status).toBe('proxy-blocked');
+    expect(state.connected).toBe(0);
+    await act(async () => { await connection().removeConnection(saved.id); });
+    expect(clear.mock.calls).toEqual([[saved.id]]);
+    expect(readConnections()).toEqual([]);
+    expect(requests).toEqual([]);
+  } finally {
+    clear.mockRestore();
+    run.mockRestore();
+    await unmount();
+  }
+});
 
 test('manual reconnect and password submission each verify the identity learned at first sign-in', async () => {
   let serverId = 'saved';

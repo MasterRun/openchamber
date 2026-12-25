@@ -826,7 +826,11 @@ function MobileAppContent({ apis, hasRuntimeEndpoint }: MobileAppProps & { hasRu
     const validationSeq = ++nativeResumeValidationSeqRef.current;
     if (!getRuntimeApiBaseUrl()) {
       logMobileConnectEvent('resume:auto-connect', {});
-      void autoConnectLastInstance();
+      void autoConnectLastInstance().then((result) => {
+        if (result.status === 'proxy-blocked' && nativeResumeValidationSeqRef.current === validationSeq) {
+          setAutoConnectNotice({ kind: result.status, label: result.label, reason: result.reason });
+        }
+      });
       return;
     }
     logMobileConnectEvent('resume:reprobe', {});
@@ -919,7 +923,9 @@ function MobileAppContent({ apis, hasRuntimeEndpoint }: MobileAppProps & { hasRu
       const outcome = await autoConnectLastInstance()
         .catch((): AutoConnectOutcome => ({ status: 'no-candidate' }));
       if (cancelled) return;
-      if (outcome.status === 'unreachable' || outcome.status === 'relay-limit') {
+      if (outcome.status === 'proxy-blocked') {
+        setAutoConnectNotice({ kind: outcome.status, label: outcome.label, reason: outcome.reason });
+      } else if (outcome.status === 'unreachable' || outcome.status === 'relay-limit') {
         setAutoConnectNotice({ kind: outcome.status, label: outcome.label });
       } else if (outcome.status === 'needs-login') {
         setAutoConnectNotice({ kind: 'auth-expired', label: outcome.label });
@@ -948,6 +954,10 @@ function MobileAppContent({ apis, hasRuntimeEndpoint }: MobileAppProps & { hasRu
       if (cancelled) return;
       if (outcome === 'switched' || outcome === 'unchanged') return;
       const label = getAutoConnectTargetLabel();
+      if (outcome === 'proxy-blocked') {
+        dropToConnectScreen({ kind: 'proxy-blocked', label: label ?? '' });
+        return;
+      }
       if (outcome === 'needs-login') {
         dropToConnectScreen({ kind: 'auth-expired', label: label ?? '' });
         return;
@@ -963,7 +973,9 @@ function MobileAppContent({ apis, hasRuntimeEndpoint }: MobileAppProps & { hasRu
       }
       const fallback = await autoConnectLastInstance().catch((): AutoConnectOutcome => ({ status: 'no-candidate' }));
       if (cancelled || fallback.status === 'connected') return;
-      if (fallback.status === 'needs-login') {
+      if (fallback.status === 'proxy-blocked') {
+        dropToConnectScreen({ kind: fallback.status, label: fallback.label, reason: fallback.reason });
+      } else if (fallback.status === 'needs-login') {
         dropToConnectScreen({ kind: 'auth-expired', label: fallback.label });
       } else if (fallback.status === 'unreachable' || fallback.status === 'relay-limit') {
         dropToConnectScreen({ kind: fallback.status, label: fallback.label });

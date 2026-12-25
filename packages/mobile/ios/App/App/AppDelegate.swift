@@ -233,6 +233,8 @@ class BridgeViewController: CAPBridgeViewController {
         let controller = handler.contentController
         controller.removeScriptMessageHandler(forName: "bridge")
         controller.add(MainFrameBridgeHandler(target: handler), name: "bridge")
+        // Register only after the frame and origin filter is in place.
+        bridge?.registerPluginInstance(ProxyLoginPlugin())
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -519,6 +521,11 @@ private final class MainFrameBridgeHandler: NSObject, WKScriptMessageHandler {
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.frameInfo.isMainFrame else { return }
+        if let body = message.body as? [String: Any], body["pluginId"] as? String == "ProxyLogin" {
+            let origin = message.frameInfo.securityOrigin
+            guard origin.protocol == "capacitor", origin.host == "localhost", origin.port == 0,
+                  ProxyLoginPlugin.isLocal(message.webView?.url) else { return }
+        }
         target?.userContentController(userContentController, didReceive: message)
     }
 }

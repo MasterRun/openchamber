@@ -144,7 +144,7 @@ export const syncPushTokenToSavedConnections = async (
   }
 
   return inPushRequestOrder(async () => {
-    const connections = readConnections();
+    const connections = readConnections().filter((connection) => !connection.proxy);
     const runtimeKey = getRuntimeKey();
     const results = await Promise.all(connections.map((connection) =>
       sendPushTokenToSavedConnection(connection, action, payload).catch(() => false)));
@@ -158,10 +158,11 @@ export const syncPushTokenToSavedConnections = async (
 export const nativePushHasTarget = (activeDelivery: { localOnly: boolean } | null | undefined): boolean => {
   if (activeDelivery?.localOnly !== true) return true;
   const runtimeKey = getRuntimeKey();
-  return readConnections().some((connection) => secureTokenKeyOf(connection) !== runtimeKey);
+  return readConnections().some((connection) => !connection.proxy && secureTokenKeyOf(connection) !== runtimeKey);
 };
 
 export const forgetPushTokenForConnection = async (connection: MobileSavedConnection): Promise<void> => {
+  if (connection.proxy) return;
   const deviceToken = lastPushTokenForSavedConnections ?? (await loadStoredPushToken())?.token ?? null;
   if (!deviceToken) return;
   const prepared = await prepareSavedConnectionRequest(connection);

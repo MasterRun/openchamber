@@ -1,0 +1,31 @@
+import { registerPlugin } from '@capacitor/core';
+
+import { createProxyTransport, type ProxyLoginPlugin, type ProxyResult } from './mobileProxyTransport';
+
+export const proxyLogin = createProxyTransport(registerPlugin<ProxyLoginPlugin>('ProxyLogin'));
+
+export const proxyText = (locale: string) => {
+  const zh = locale?.startsWith('zh');
+  return {
+    login: zh ? '可信登录地址（HTTPS，含路径）' : 'Trusted login URL (HTTPS with path)',
+    invalid: zh ? '请填写 HTTPS 业务地址及独立的登录路径，不含查询参数或片段。' : 'Use an HTTPS server URL and a distinct HTTPS login path without a query or fragment.',
+    manual: zh ? '打开 Tinyauth 登录页' : 'Open Tinyauth sign-in',
+    logout: zh ? '退出 Tinyauth' : 'Sign out of Tinyauth',
+    inactive: zh ? '请先断开当前实例，再修改代理设置。' : 'Disconnect this instance before changing its proxy settings.',
+    result: (kind: ProxyResult['kind']) => {
+      switch (kind) {
+        case 'paused': return zh ? '已暂停自动登录，请手动连接。' : 'Automatic sign-in paused. Connect manually to resume.';
+        case 'runtime-unavailable': return zh ? '已验证会话，受管连接尚未就绪。' : 'Session verified. Managed connection is not ready.';
+        case 'write-unknown': return zh ? '提交结果未知。请重新连接以检查会话。' : 'Submission outcome unknown. Reconnect to check the session.';
+        case 'identity-mismatch': return zh ? '服务器身份不匹配。' : 'Server identity mismatch.';
+        case 'rate-limited': return zh ? '登录次数受限，请稍后再试。' : 'Too many attempts. Try again later.';
+        case 'wrong-password': return zh ? 'OpenChamber 密码错误。' : 'Incorrect OpenChamber password.';
+        case 'tunnel-locked': return zh ? '隧道已锁定，请检查实例地址。' : 'Tunnel locked. Check the server URL.';
+        case 'manual': return zh ? '无法识别响应。请核对地址后从实例菜单手动登录。' : 'Unknown response. Check the URLs and sign in from the instance menu.';
+        case 'session-locked':
+        case 'client-required': return zh ? '请连接实例以完成 OpenChamber 登录。' : 'Connect to complete OpenChamber sign-in.';
+        default: return zh ? '无法使用受管连接。' : 'Managed connection unavailable.';
+      }
+    },
+  };
+};

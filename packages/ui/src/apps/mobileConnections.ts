@@ -24,6 +24,8 @@ import { readSessionStatus, untilAccessReady } from './mobileSessionAnswer';
 import { fetchThroughRelayOnce, fetchThroughRelayWithRetry } from './mobileRelayFetch';
 import { mobileHeadersForUrl, mobileRequestHeadersSchema, type MobileRequestHeaders } from './mobileRequestHeaders';
 import { isAutoConnectSuppressed, resumeAutoConnect, suppressAutoConnect } from './mobileAutoConnectGate';
+import { proxyLogin, proxyText } from './mobileProxyLogin';
+import { parseProxyPolicy, proxyPolicy, type ProxyPolicy, type ProxyResult } from './mobileProxyTransport';
 
 const MOBILE_CONNECTIONS_STORAGE_KEY = 'openchamber.mobile.connections.v1';
 export const MOBILE_CONNECTIONS_CHANGED_EVENT = 'openchamber:mobile-connections-changed';
@@ -93,6 +95,7 @@ export type MobileTransportCandidate =
   | { kind: 'relay'; relay: MobileRelayConfig };
 
 export type MobileSavedConnection = {
+  proxy?: ProxyPolicy;
   id: string;
   label: string;
   candidates: MobileTransportCandidate[];
@@ -107,6 +110,7 @@ export type MobileSavedConnection = {
 };
 
 type MobilePendingConnection = {
+  proxy?: ProxyPolicy;
   id: string;
   label: string;
   candidates: MobileTransportCandidate[];
@@ -118,6 +122,8 @@ type MobilePendingConnection = {
 };
 
 type MobileConnectInput = {
+  proxyLoginUrl?: string | null;
+  openProxyLogin?: boolean;
   id?: string;
   url?: string;
   candidates?: MobileTransportCandidate[];
@@ -172,7 +178,7 @@ export const connectionDisplayUrl = (connection: { candidates: MobileTransportCa
   return relay ? canonicalRelayUrl(relay) : '';
 };
 
-type MobileConnectionIdentity = { candidates: MobileTransportCandidate[]; serverId?: string; pushServerId?: string };
+type MobileConnectionIdentity = { candidates: MobileTransportCandidate[]; serverId?: string; pushServerId?: string; proxy?: ProxyPolicy; id?: string };
 
 const authServerIdOf = (connection: MobileConnectionIdentity): string | null =>
   connection.serverId || relayCandidateOf(connection)?.serverId || null;
@@ -181,6 +187,7 @@ export const pushServerIdOf = (connection: MobileConnectionIdentity): string | n
   authServerIdOf(connection) || connection.pushServerId || null;
 
 export const secureTokenKeyOf = (connection: MobileConnectionIdentity): string => {
+  if (connection.proxy) return `proxy:${connection.id}`;
   const relay = relayCandidateOf(connection);
   if (relay) return relayConnectionRuntimeKey(relay);
   if (connection.serverId) return `server:${connection.serverId}`;
@@ -189,6 +196,7 @@ export const secureTokenKeyOf = (connection: MobileConnectionIdentity): string =
 };
 
 const isSameDevice = (a: MobileConnectionIdentity, b: MobileConnectionIdentity): boolean => {
+  if (a.proxy || b.proxy) return Boolean(a.proxy && b.proxy && a.id && a.id === b.id);
   const aServerId = authServerIdOf(a);
   const bServerId = authServerIdOf(b);
   if (aServerId && bServerId) return aServerId === bServerId;
@@ -389,6 +397,11 @@ export const readConnections = (requireStorage = false): MobileSavedConnection[]
         requestHeadersKey: native ? mobileHeadersKeySchema.safeParse(c.requestHeadersKey).data : undefined,
         requestHeaders: native ? undefined : mobileRequestHeadersSchema.safeParse(c.requestHeaders).data,
       };
+      if (c.proxy !== undefined) {
+        const proxy = candidates.length === 1 && candidates[0].kind === 'direct' ? parseProxyPolicy(c.proxy, candidates[0].url) : null;
+        if (!proxy || !c.id.trim()) return [];
+        return [{ ...base, proxy, requestHeadersKey: undefined, requestHeaders: undefined }];
+      }
       if (native) return [{ ...base, hasToken: Boolean(c.hasToken) || Boolean(inlineToken) }];
       return [{ ...base, clientToken: inlineToken, hasToken: Boolean(inlineToken) }];
     })
@@ -413,6 +426,7 @@ const writeConnections = (connections: MobileSavedConnection[]): boolean => {
       instanceId: c.instanceId,
       lastUsedAt: c.lastUsedAt,
     };
+    if (c.proxy) return { ...shared, proxy: c.proxy };
     return native
       ? { ...shared, hasToken: Boolean(c.hasToken || c.clientToken), requestHeadersKey: c.requestHeadersKey }
       : { ...shared, clientToken: c.clientToken, requestHeaders: c.requestHeaders };
@@ -429,13 +443,14 @@ const writeConnections = (connections: MobileSavedConnection[]): boolean => {
 
 const upsertConnectionInList = (
   connections: MobileSavedConnection[],
-  draft: { id?: string; label: string; candidates: MobileTransportCandidate[]; serverId?: string; pushServerId?: string; instanceId?: string; clientToken?: string; hasToken?: boolean },
+  draft: { id?: string; label: string; candidates: MobileTransportCandidate[]; serverId?: string; pushServerId?: string; instanceId?: string; clientToken?: string; hasToken?: boolean; proxy?: ProxyPolicy | null },
 ): MobileSavedConnection[] => {
   const existing = (draft.id ? connections.find((item) => item.id === draft.id) : undefined)
-    ?? connections.find((item) => isSameDevice(item, draft));
+    ?? connections.find((item) => isSameDevice(item, { ...draft, proxy: draft.proxy ?? undefined }));
   const native = isCapacitorApp();
   const next: MobileSavedConnection = {
     id: draft.id || existing?.id || crypto.randomUUID(),
+    proxy: draft.proxy === undefined ? existing?.proxy : draft.proxy ?? undefined,
     label: draft.label,
     candidates: draft.candidates,
     serverId: draft.serverId ?? existing?.serverId,
@@ -556,7 +571,7 @@ export const loadMobileConnections = async (): Promise<MobileSavedConnection[]> 
 };
 
 const persistMobileConnection = async (
-  connection: { id?: string; label: string; candidates: MobileTransportCandidate[]; serverId?: string; pushServerId?: string; instanceId?: string; clientToken?: string; requestHeaders?: MobileRequestHeaders | null },
+  connection: { id?: string; label: string; candidates: MobileTransportCandidate[]; serverId?: string; pushServerId?: string; instanceId?: string; clientToken?: string; requestHeaders?: MobileRequestHeaders | null; proxy?: ProxyPolicy | null },
 ): Promise<MobileSavedConnection[]> => {
   let newHeadersKey: string | undefined;
   if (isCapacitorApp() && connection.requestHeaders) {
@@ -567,6 +582,14 @@ const persistMobileConnection = async (
   }
   const previous = readConnections();
   const next = upsertConnectionInList(previous, connection);
+  if (next[0].proxy) {
+    const [address] = next[0].candidates;
+    const policy = address?.kind === 'direct' && parseProxyPolicy(next[0].proxy, address.url);
+    if (!policy || next[0].candidates.length !== 1 || connection.clientToken || connection.requestHeaders) throw new MobileHeaderStorageError();
+    next[0].proxy = policy;
+    next[0].clientToken = undefined;
+    next[0].hasToken = false;
+  }
   if (connection.requestHeaders !== undefined) {
     next[0].requestHeadersKey = newHeadersKey;
     next[0].requestHeaders = isCapacitorApp() ? undefined : connection.requestHeaders ?? undefined;
@@ -597,10 +620,11 @@ export const upsertMobileConnection = async (
 const deleteMobileConnection = async (id: string): Promise<MobileSavedConnection[]> => {
   const connections = readConnections();
   const removed = connections.find((connection) => connection.id === id) ?? null;
+  if (removed?.proxy) await proxyLogin.clear(id);
   const next = connections.filter((connection) => connection.id !== id);
   if (!writeConnections(next)) throw new MobileHeaderStorageError();
   if (removed?.requestHeadersKey) await deleteSecureHeaders(removed.requestHeadersKey);
-  if (removed && isCapacitorApp()) await deleteSecureToken(secureTokenKeyOf(removed));
+  if (removed && !removed.proxy && isCapacitorApp()) await deleteSecureToken(secureTokenKeyOf(removed));
   if (removed) writeLastTransport(secureTokenKeyOf(removed), null);
   return next;
 };
@@ -746,6 +770,7 @@ const switchToTransport = (
   token: string | null,
   options?: { runtimeKey?: string; grant?: string; requestHeaders?: MobileRequestHeaders },
 ): void => {
+  proxyLogin.invalidate();
   resumeAutoConnect();
   if (options?.runtimeKey) writeLastTransport(options.runtimeKey, transport.kind);
   if (transport.kind === 'relay') {
@@ -762,6 +787,7 @@ export const getAutoConnectTargetLabel = (): string | null => {
 };
 
 export type AutoConnectOutcome =
+  | { status: 'proxy-blocked'; label: string; reason: ProxyResult['kind'] }
   | { status: 'connected' }
   | { status: 'no-candidate' }
   | { status: 'unreachable'; label: string }
@@ -775,6 +801,7 @@ const selectionSuperseded = (generation: number | undefined, allowDuringNotifica
   (generation !== undefined && generation !== connectionSelectionGeneration) || (!allowDuringNotificationSwitch && notificationSwitchCount > 0);
 
 export const suppressAutoConnectUntilManualConnect = (): void => {
+  proxyLogin.invalidate(undefined, true);
   suppressAutoConnect();
   connectionSelectionGeneration += 1;
   instanceChangeGeneration += 1;
@@ -785,6 +812,16 @@ const connectSavedConnection = async (
   candidate: MobileSavedConnection,
   options: { fast: boolean; skipIfConnected?: boolean; selectionGeneration?: number; allowDuringNotificationSwitch?: boolean; expectedServerId?: string },
 ): Promise<AutoConnectOutcome> => {
+  if (candidate.proxy) {
+    const current = () => !selectionSuperseded(options.selectionGeneration, options.allowDuringNotificationSwitch)
+      && !(options.skipIfConnected && getRuntimeApiBaseUrl());
+    if (!current()) return { status: 'no-candidate' };
+    const result = await proxyLogin.run({ id: candidate.id, proxy: candidate.proxy,
+      expectedServerId: pushServerIdOf(candidate) ?? options.expectedServerId }, { current });
+    if (result.kind === 'connected') return { status: 'connected' };
+    if (!current() || result.kind === 'stale') return { status: 'no-candidate' };
+    return { status: 'proxy-blocked', label: candidate.label, reason: result.kind };
+  }
   let token: string | undefined;
   if (isCapacitorApp()) {
     if (candidate.hasToken) {
@@ -890,7 +927,7 @@ export const connectAccountMachineWithGrant = async (machine: AccountMachine, { 
 export type SavedInstanceSwitchOutcome = 'active' | 'switched' | 'unavailable';
 
 const savedConnectionsAnsweringAs = async (serverId: string): Promise<MobileSavedConnection[]> => {
-  const answers = await Promise.all(readConnections().filter((entry) => !pushServerIdOf(entry)).map(async (entry) => {
+  const answers = await Promise.all(readConnections().filter((entry) => !entry.proxy && !pushServerIdOf(entry)).map(async (entry) => {
     const requestHeaders = await readConnectionHeaders(entry).catch(() => undefined);
     for (const candidate of directCandidates(entry)) {
       const url = normalizeConnectionUrl(candidate.url) || candidate.url;
@@ -923,8 +960,9 @@ export const switchToSavedAccountInstance = async (instanceId: string): Promise<
 };
 
 const switchToConnections = async (connections: MobileSavedConnection[], serverId?: string): Promise<SavedInstanceSwitchOutcome> => {
+  proxyLogin.invalidate();
   connectionSelectionGeneration += 1;
-  if (connections.some((connection) => secureTokenKeyOf(connection) === getRuntimeKey())) return 'active';
+  if (connections.some((connection) => !connection.proxy && secureTokenKeyOf(connection) === getRuntimeKey())) return 'active';
   instanceChangeGeneration += 1;
   const selectionGeneration = connectionSelectionGeneration;
   notificationSwitchCount += 1;
@@ -1088,7 +1126,7 @@ export const isActiveRuntimeConnection = (connection: MobileSavedConnection): bo
   return Boolean(runtimeKey) && secureTokenKeyOf(connection) === runtimeKey;
 };
 
-type ReprobeOutcome = 'switched' | 'unchanged' | 'unreachable' | 'relay-limit' | 'needs-login' | 'no-connection' | 'identity-mismatch';
+type ReprobeOutcome = 'switched' | 'unchanged' | 'unreachable' | 'relay-limit' | 'needs-login' | 'no-connection' | 'identity-mismatch' | 'proxy-blocked';
 
 export const reprobeActiveConnection = async (options?: { fast?: boolean; warm?: boolean }): Promise<ReprobeOutcome> => {
   if (notificationSwitchCount > 0) return 'unchanged';
@@ -1105,6 +1143,11 @@ export const reprobeActiveConnection = async (options?: { fast?: boolean; warm?:
   const changeGeneration = instanceChangeGeneration;
   const instanceChanged = () => !isCurrentRuntime() || changeGeneration !== instanceChangeGeneration;
   const superseded = () => instanceChanged() || selectionGeneration !== connectionSelectionGeneration;
+  if (active.proxy) {
+    const result = await proxyLogin.run({ id: active.id, proxy: active.proxy, expectedServerId: pushServerIdOf(active) ?? undefined }, { current: () => !superseded() });
+    if (superseded() || result.kind === 'stale') return 'proxy-blocked';
+    return result.kind === 'connected' ? 'unchanged' : 'proxy-blocked';
+  }
   const runtimeKey = secureTokenKeyOf(active);
   const token = isCapacitorApp() && active.hasToken ? await readSecureToken(runtimeKey) : active.clientToken;
   if (!token && active.hasToken) {
@@ -1170,6 +1213,7 @@ export const resumeMobileConnection = async (warm: boolean, stillCurrent: () => 
     if (!stillCurrent()) return 'superseded';
     outcome = await reprobeActiveConnection({ fast: delay !== 10000, warm });
     if (!stillCurrent()) return 'superseded';
+    if (warm && outcome === 'proxy-blocked') return 'retained';
     if (outcome !== 'unreachable') return outcome;
   }
   return warm ? 'retained' : outcome;
@@ -1266,13 +1310,14 @@ type UseMobileConnection = {
   connectAccountMachine: (machine: AccountMachine, granted: MachineGrant) => Promise<MachineConnectOutcome>;
   submitPassword: (password: string) => Promise<void>;
   cancelPassword: () => void;
+  cancelProxy: () => void;
   saveConnection: (input: MobileConnectInput) => Promise<MobileSavedConnection | null>;
   removeConnection: (id: string) => Promise<MobileSavedConnection | null>;
   setError: (message: string | null) => void;
 };
 
 export const useMobileConnection = (onConnected: () => void): UseMobileConnection => {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [connections, setConnections] = React.useState<MobileSavedConnection[]>(() => readConnections());
   const [busyOperation, setBusyOperation] = React.useState<'connect' | 'password' | 'pairing' | null>(null);
   const [error, setError] = React.useState<string | null>(null);
@@ -1280,6 +1325,12 @@ export const useMobileConnection = (onConnected: () => void): UseMobileConnectio
   const connectionsRef = React.useRef(connections);
   const busyRef = React.useRef<'connect' | 'password' | 'pairing' | null>(null);
   const passwordOperationRef = React.useRef(createMobilePasswordOperationTracker());
+  const proxyOperation = React.useRef<string | null>(null);
+  const cancelProxy = React.useCallback(() => {
+    if (proxyOperation.current) proxyLogin.invalidate(proxyOperation.current, true);
+    proxyOperation.current = null;
+  }, []);
+  React.useEffect(() => cancelProxy, [cancelProxy]);
 
   const applyConnections = React.useCallback((next: MobileSavedConnection[]) => {
     connectionsRef.current = next;
@@ -1312,6 +1363,9 @@ export const useMobileConnection = (onConnected: () => void): UseMobileConnectio
   }, [applyConnections]);
 
   const connect = React.useCallback(async (input: MobileConnectInput) => {
+    if (busyRef.current) return;
+    proxyLogin.invalidate();
+    const selection = ++connectionSelectionGeneration;
     setError(null);
     beginBusy('connect');
     let heldTunnel: HeldRelayTunnel | undefined;
@@ -1324,8 +1378,32 @@ export const useMobileConnection = (onConnected: () => void): UseMobileConnectio
       const connections = readConnections(true);
       const saved = input.id
         ? connections.find((c) => c.id === input.id)
-        : connections.find((c) => candidateSetsMatch(c.candidates, candidates));
+        : connections.find((c) => typeof input.proxyLoginUrl !== 'string' && !c.proxy && candidateSetsMatch(c.candidates, candidates));
       const label = input.label?.trim() || saved?.label || getConnectionLabel(connectionDisplayUrl({ candidates }));
+      if (saved?.proxy || typeof input.proxyLoginUrl === 'string') {
+        const proxy = saved?.proxy ?? proxyPolicy(input.url ?? '', input.proxyLoginUrl ?? '');
+        if (!proxy || (input.id && !saved?.proxy) || input.relay || input.clientToken || input.requestHeaders) {
+          setError(proxyText(locale).invalid);
+          return;
+        }
+        const previous = saved ?? connections.find((c) => c.proxy?.baseUrl === proxy.baseUrl && c.proxy?.loginUrl === proxy.loginUrl);
+        const id = previous?.id ?? crypto.randomUUID();
+        const current = () => selection === connectionSelectionGeneration && proxyOperation.current === id;
+        proxyOperation.current = id;
+        const draft = { id, label, proxy, candidates: [{ kind: 'direct' as const, url: proxy.baseUrl }] };
+        if (!previous) await persistMetadata(draft);
+        if (!current()) return;
+        const expectedServerId = previous ? pushServerIdOf(previous) ?? undefined : undefined;
+        const result = await proxyLogin.run({ id, proxy, expectedServerId }, { manual: true, openLogin: input.openProxyLogin, current });
+        if (!current() || result.kind === 'stale') return;
+        if (result.serverId && !expectedServerId) await persistMetadata({ ...draft, serverId: result.serverId });
+        if (!current()) return;
+        if (result.kind === 'connected') onConnected();
+        else if (result.kind === 'session-locked' || result.kind === 'client-required') {
+          setPendingConnection({ ...draft, serverId: result.serverId ?? expectedServerId });
+        } else setError(proxyText(locale).result(result.kind));
+        return;
+      }
       const requestHeaders = await resolveConnectionHeaders(input, candidates, saved);
       const headerUpdate = input.requestHeaders === undefined ? undefined : requestHeaders ?? null;
       const grant = input.relayGrant;
@@ -1382,10 +1460,11 @@ export const useMobileConnection = (onConnected: () => void): UseMobileConnectio
       console.warn('[mobile-connect] connect threw', error);
       setError(t(error instanceof MobileHeaderStorageError ? 'mobile.connect.headers.error' : 'mobile.connect.error.invalidUrl'));
     } finally {
+      proxyOperation.current = null;
       releaseHeldRelayTunnel(heldTunnel);
       endBusy('connect');
     }
-  }, [beginBusy, endBusy, onConnected, persistMetadata, t]);
+  }, [beginBusy, endBusy, locale, onConnected, persistMetadata, t]);
 
   const adoptRedeemedToken = React.useCallback(async (
     chosen: LiveTransport,
@@ -1406,7 +1485,7 @@ export const useMobileConnection = (onConnected: () => void): UseMobileConnectio
     let adopted = false;
     try {
       const identity = payload.serverId || relayCandidateOf({ candidates: deviceCandidates })?.serverId;
-      const saved = !identity && readConnections(true).find((entry) => candidateSetsMatch(entry.candidates, deviceCandidates));
+      const saved = !identity && readConnections(true).find((entry) => !entry.proxy && candidateSetsMatch(entry.candidates, deviceCandidates));
       const established = await establishLiveTransport(deviceCandidates, undefined, identity || (saved ? pushServerIdOf(saved) : null));
       if (!established || established === 'relay-limit') {
         setError(t(established ? 'mobile.connect.error.relayLimit' : 'mobile.connect.error.unreachable'));
@@ -1459,6 +1538,20 @@ export const useMobileConnection = (onConnected: () => void): UseMobileConnectio
     let chosen: LiveTransport | null = null;
     let adopted = false;
     try {
+      if (pendingConnection.proxy) {
+        const selection = connectionSelectionGeneration;
+        proxyOperation.current = id;
+        const current = () => isCurrentOperation() && selection === connectionSelectionGeneration && proxyOperation.current === id;
+        const result = await proxyLogin.run({ id, proxy: pendingConnection.proxy, expectedServerId: serverId }, {
+          manual: true, current, body: { password, trustDevice: true, issueClientToken: true, clientLabel: 'OpenChamber Mobile',
+            clientKind: 'mobile', devicePlatform: mobileDevicePlatform(), dedupeKey: mobileClientDedupeKey() },
+        });
+        if (!current() || result.kind === 'stale') return;
+        if (result.kind !== 'wrong-password' && result.kind !== 'rate-limited') setPendingConnection(null);
+        if (result.kind === 'connected') onConnected();
+        else setError(proxyText(locale).result(result.kind));
+        return;
+      }
       const established = await establishLiveTransport(candidates, requestHeaders, pushServerIdOf(pendingConnection));
       if (established !== 'relay-limit') chosen = established;
       if (!isCurrentOperation()) return;
@@ -1526,26 +1619,54 @@ export const useMobileConnection = (onConnected: () => void): UseMobileConnectio
       onConnected();
     } catch (error) {
       if (!isCurrentOperation()) return;
-      console.warn('[mobile-connect] password threw', error);
+      if (!pendingConnection.proxy) console.warn('[mobile-connect] password threw', error);
       setError(t(error instanceof MobileHeaderStorageError ? 'mobile.connect.headers.error' : 'mobile.connect.error.passwordFailed'));
     } finally {
       releaseLiveTransport(chosen, adopted);
-      if (isCurrentOperation()) endBusy('password');
+      if (isCurrentOperation()) {
+        proxyOperation.current = null;
+        endBusy('password');
+      }
     }
-  }, [beginBusy, endBusy, onConnected, pendingConnection, persistMetadata, t]);
+  }, [beginBusy, endBusy, locale, onConnected, pendingConnection, persistMetadata, t]);
 
   const cancelPassword = React.useCallback(() => {
+    cancelProxy();
+    if (pendingConnection?.proxy) proxyLogin.pause(pendingConnection.id);
     passwordOperationRef.current.cancel();
     endBusy('password');
     setPendingConnection(null);
     setError(null);
-  }, [endBusy]);
+  }, [cancelProxy, endBusy, pendingConnection]);
 
   const saveConnection = React.useCallback(async (input: MobileConnectInput): Promise<MobileSavedConnection | null> => {
     setError(null);
     let candidates = buildCandidatesFromInput(input);
     const existing = input.id ? connectionsRef.current.find((connection) => connection.id === input.id) ?? null : null;
-    if (existing) {
+    if (typeof input.proxyLoginUrl === 'string' || existing?.proxy) {
+      const text = proxyText(locale);
+      if (existing && isActiveRuntimeConnection(existing)) {
+        setError(text.inactive);
+        return null;
+      }
+      const proxy = typeof input.proxyLoginUrl === 'string' ? proxyPolicy(input.url ?? '', input.proxyLoginUrl) : null;
+      if ((!proxy && input.proxyLoginUrl !== null) || input.relay || (existing && relayCandidateOf(existing))) {
+        setError(text.invalid);
+        return null;
+      }
+      try {
+        if (existing?.proxy && (existing.proxy.baseUrl !== proxy?.baseUrl || existing.proxy.loginUrl !== proxy?.loginUrl)) await proxyLogin.clear(existing.id);
+        if (proxy) {
+          const next = await persistMetadata({ id: input.id, label: input.label?.trim() || getConnectionLabel(proxy.baseUrl),
+            proxy, candidates: [{ kind: 'direct', url: proxy.baseUrl }], requestHeaders: null });
+          return next[0];
+        }
+      } catch {
+        setError(text.result('unavailable'));
+        return null;
+      }
+    }
+    if (existing && !existing.proxy) {
       const inputDirects = candidates.filter((c): c is Extract<MobileTransportCandidate, { kind: 'direct' }> => c.kind === 'direct');
       const preservedHttps = directCandidates(existing).filter(
         (c) => c.url.startsWith('https://') && !inputDirects.some((n) => isSameConnectionUrl(n.url, c.url)),
@@ -1576,7 +1697,7 @@ export const useMobileConnection = (onConnected: () => void): UseMobileConnectio
     }
     try {
       const requestHeaders = input.requestHeaders === undefined ? undefined : await resolveConnectionHeaders(input, candidates, existing ?? undefined) ?? null;
-      const next = await persistMetadata({ id: input.id, label, candidates, clientToken, requestHeaders });
+      const next = await persistMetadata({ id: input.id, label, candidates, clientToken, requestHeaders, proxy: null });
       if (existing && isActiveRuntimeConnection(existing) && !isRelayModeActive() && input.requestHeaders !== undefined) {
         switchToTransport({ kind: 'direct', url: getRuntimeApiBaseUrl() }, getRuntimeBearerTokenSync() || null, {
           runtimeKey: getRuntimeKey(), requestHeaders: requestHeaders ?? undefined,
@@ -1587,7 +1708,7 @@ export const useMobileConnection = (onConnected: () => void): UseMobileConnectio
       setError(t('mobile.connect.headers.error'));
       return null;
     }
-  }, [persistMetadata, t]);
+  }, [locale, persistMetadata, t]);
 
   const removeConnection = React.useCallback(async (id: string): Promise<MobileSavedConnection | null> => {
     const removed = connectionsRef.current.find((connection) => connection.id === id) ?? null;
@@ -1612,6 +1733,7 @@ export const useMobileConnection = (onConnected: () => void): UseMobileConnectio
     connectAccountMachine,
     submitPassword,
     cancelPassword,
+    cancelProxy,
     saveConnection,
     removeConnection,
     setError,

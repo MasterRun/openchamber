@@ -2,6 +2,7 @@ import React from 'react';
 
 import { Icon } from '@/components/icon/Icon';
 import { Button } from '@/components/ui/button';
+import { Switch } from '@/components/ui/switch';
 import { MobileOverlayPanel } from '@/components/ui/MobileOverlayPanel';
 import { MobileSheetRow, MobileSheetSection } from '@/components/ui/MobileSheetList';
 import { OpenChamberLogo } from '@/components/ui/OpenChamberLogo';
@@ -29,12 +30,15 @@ import {
   type MobileSavedConnection,
 } from './mobileConnections';
 import { forgetPushTokenForConnection } from './mobilePushTokens';
+import { proxyLogin, proxyText } from './mobileProxyLogin';
+import type { ProxyResult } from './mobileProxyTransport';
 import { isQrScanSupported, parseConnectionPayload, scanConnectionQr } from './mobileQrScan';
 import { MobileQrConnectionLoading, MobileQrScannerOverlay } from './MobileQrScannerOverlay';
 import { buildMobileHeaderValues, createMobileHeaderDrafts, type MobileHeaderDraft } from './mobileRequestHeaders';
 
 export type MobileConnectionNotice = {
-  kind: 'unreachable' | 'relay-limit' | 'auth-expired';
+  kind: 'unreachable' | 'relay-limit' | 'auth-expired' | 'proxy-blocked';
+  reason?: ProxyResult['kind'];
   label: string;
 };
 
@@ -52,7 +56,8 @@ const hasAnyHeader = (headers: MobileHeaderDraft[]): boolean =>
 
 export const MobileConnectionsView: React.FC<Props> = (props) => {
   const { mode, onConnected } = props;
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const text = proxyText(locale);
   const conn = useMobileConnection(onConnected);
   const {
     connections, isBusy, isPasswordBusy, error, pendingConnection,
@@ -67,6 +72,8 @@ export const MobileConnectionsView: React.FC<Props> = (props) => {
 
   const [formTarget, setFormTarget] = React.useState<FormTarget | null>(null);
   const [url, setUrl] = React.useState('');
+  const [useProxy, setUseProxy] = React.useState(false);
+  const [loginUrl, setLoginUrl] = React.useState('');
   const [label, setLabel] = React.useState('');
   const [clientToken, setClientToken] = React.useState('');
   const [headers, setHeaders] = React.useState<MobileHeaderDraft[]>([]);
@@ -83,6 +90,7 @@ export const MobileConnectionsView: React.FC<Props> = (props) => {
 
   const [connectingId, setConnectingId] = React.useState<string | null>(null);
   const [password, setPassword] = React.useState('');
+  React.useEffect(() => { if (!pendingConnection) setPassword(''); }, [pendingConnection]);
 
   const [isScanning, setIsScanning] = React.useState(false);
   const scanBlink = useWaitingBlink(isScanning);
@@ -97,11 +105,14 @@ export const MobileConnectionsView: React.FC<Props> = (props) => {
     editRequestRef.current += 1;
     setFormTarget(null);
     setUrl('');
+    setUseProxy(false);
+    setLoginUrl('');
+    conn.cancelProxy();
     setLabel('');
     setClientToken('');
     setHeaders([]);
     setError(null);
-  }, [setError]);
+  }, [conn.cancelProxy, setError]);
 
   const openAddForm = () => {
     editRequestRef.current += 1;
@@ -127,6 +138,8 @@ export const MobileConnectionsView: React.FC<Props> = (props) => {
       setFormTarget({ kind: 'edit', id: connection.id });
       setUrl(isRelayOnly(connection) ? '' : config?.url || connectionDisplayUrl(connection));
       setLabel(connection.label);
+      setUseProxy(Boolean(connection.proxy));
+      setLoginUrl(connection.proxy?.loginUrl ?? '');
       setClientToken(connection.clientToken || '');
       setHeaders(createMobileHeaderDrafts(config?.values));
       setError(null);
@@ -136,7 +149,7 @@ export const MobileConnectionsView: React.FC<Props> = (props) => {
   };
 
   const handleUrlChange = (value: string) => {
-    if (mode === 'welcome' && /^openchamber:\/\//i.test(value.trim())) {
+    if (!useProxy && mode === 'welcome' && /^openchamber:\/\//i.test(value.trim())) {
       const payload = parseConnectionPayload(value);
       if (payload) {
         if ('pairing' in payload) {
@@ -157,9 +170,10 @@ export const MobileConnectionsView: React.FC<Props> = (props) => {
     if (mode === 'welcome' && formTarget?.kind === 'add') {
       void connect({
         url,
-        clientToken,
+        proxyLoginUrl: useProxy ? loginUrl : null,
+        clientToken: useProxy ? undefined : clientToken,
         label,
-        requestHeaders: hasAnyHeader(headers) ? buildMobileHeaderValues(headers) : undefined,
+        requestHeaders: !useProxy && hasAnyHeader(headers) ? buildMobileHeaderValues(headers) : undefined,
       });
       return;
     }
@@ -169,8 +183,9 @@ export const MobileConnectionsView: React.FC<Props> = (props) => {
       id: editingConnection?.id,
       url,
       label,
-      clientToken,
-      requestHeaders: editingRelayOnly ? undefined : buildMobileHeaderValues(headers),
+      proxyLoginUrl: useProxy ? loginUrl : null,
+      clientToken: useProxy ? undefined : clientToken,
+      requestHeaders: editingRelayOnly || useProxy ? undefined : buildMobileHeaderValues(headers),
     }).then((saved) => {
       if (saved) closeForm();
     }).finally(() => setIsSaving(false));
@@ -234,9 +249,10 @@ export const MobileConnectionsView: React.FC<Props> = (props) => {
     editRequestRef.current += 1;
   }, []);
 
-  const connectTo = (connection: MobileSavedConnection) => {
+  const connectTo = (connection: MobileSavedConnection, openProxyLogin = false) => {
     setConnectingId(connection.id);
-    void connect({ id: connection.id, candidates: connection.candidates, clientToken: connection.clientToken, label: connection.label })
+    void connect({ id: connection.id, candidates: connection.candidates, clientToken: connection.clientToken, label: connection.label,
+      proxyLoginUrl: connection.proxy?.loginUrl, openProxyLogin })
       .finally(() => setConnectingId(null));
   };
 
@@ -278,7 +294,7 @@ export const MobileConnectionsView: React.FC<Props> = (props) => {
     <div role="status" className="flex items-center gap-2.5 rounded-lg bg-[var(--status-warning-background)] px-3 py-2.5">
       <Icon name={props.notice.kind === 'auth-expired' ? 'lock' : 'cloud-off'} className="size-4 shrink-0 text-[var(--status-warning)]" />
       <p className="min-w-0 flex-1 typography-meta text-foreground">
-        {props.notice.kind === 'auth-expired'
+        {props.notice.kind === 'proxy-blocked' ? text.result(props.notice.reason ?? 'unavailable') : props.notice.kind === 'auth-expired'
           ? t('mobile.connect.notice.authExpired', { label: props.notice.label })
           : props.notice.kind === 'relay-limit'
             ? t('mobile.connect.notice.relayLimit', { label: props.notice.label })
@@ -480,6 +496,22 @@ export const MobileConnectionsView: React.FC<Props> = (props) => {
             <MobileSheetRow icon="edit" disabled={isSaving} onClick={() => openEditForm(actionsConnection)}>
               {t('mobile.instances.edit')}
             </MobileSheetRow>
+            {actionsConnection.proxy ? (
+              <>
+                <MobileSheetRow icon="lock" disabled={isBusy || isSaving} onClick={() => {
+                  closeActions();
+                  connectTo(actionsConnection, true);
+                }}>{text.manual}</MobileSheetRow>
+                <MobileSheetRow icon="lock" disabled={isBusy || isSaving} onClick={() => {
+                  closeActions();
+                  setIsSaving(true);
+                  void proxyLogin.clear(actionsConnection.id).then(() => {
+                    if (mode === 'instances' && isActiveRuntimeConnection(actionsConnection)) props.onActiveConnectionDeleted();
+                    else setError(text.result('paused'));
+                  }).catch(() => setError(text.result('unavailable'))).finally(() => setIsSaving(false));
+                }}>{text.logout}</MobileSheetRow>
+              </>
+            ) : null}
             <MobileSheetRow
               icon="delete-bin"
               destructive
@@ -511,6 +543,7 @@ export const MobileConnectionsView: React.FC<Props> = (props) => {
               <input
                 {...mobileInputKeyboardProps}
                 value={url}
+                disabled={useProxy && (isSaving || isBusy)}
                 onChange={(event) => handleUrlChange(event.target.value)}
                 placeholder={t('mobile.connect.url.placeholder')}
                 type="url"
@@ -533,7 +566,20 @@ export const MobileConnectionsView: React.FC<Props> = (props) => {
               className={mobileConnectionInputClass}
             />
           </label>
-          {editingRelayOnly ? null : (
+          {editingConnection?.candidates.some((candidate) => candidate.kind === 'relay') ? null : (
+            <label className="flex items-center justify-between gap-3 px-1 typography-ui-label">
+              Tinyauth
+              <Switch checked={useProxy} onCheckedChange={setUseProxy} disabled={isSaving || isBusy} />
+            </label>
+          )}
+          {useProxy ? (
+            <label className="flex flex-col gap-1.5">
+              <span className="px-1 typography-meta text-muted-foreground">{text.login}</span>
+              <input {...mobileInputKeyboardProps} value={loginUrl} onChange={(event) => setLoginUrl(event.target.value)}
+                type="url" inputMode="url" autoCapitalize="none" required disabled={isSaving || isBusy}
+                placeholder="https://auth.example.com/login" className={mobileConnectionInputClass} />
+            </label>
+          ) : editingRelayOnly ? null : (
             <label className="flex flex-col gap-1.5">
               <span className="px-1 typography-meta text-muted-foreground">{t('mobile.connect.token.label')}</span>
               <input
@@ -547,7 +593,7 @@ export const MobileConnectionsView: React.FC<Props> = (props) => {
               <span className="px-1 typography-micro text-muted-foreground">{t('mobile.connect.token.hint')}</span>
             </label>
           )}
-          {editingRelayOnly ? null : <MobileConnectionHeaders value={headers} onChange={setHeaders} disabled={isSaving || isBusy} />}
+          {editingRelayOnly || useProxy ? null : <MobileConnectionHeaders value={headers} onChange={setHeaders} disabled={isSaving || isBusy} />}
           {error ? <p className="px-1 typography-meta text-[var(--status-error-text)]">{error}</p> : null}
           <div className="flex justify-end">
             {mode === 'welcome' && formTarget?.kind === 'add' ? (
