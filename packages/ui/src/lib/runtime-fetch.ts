@@ -1,3 +1,4 @@
+import { managedRuntime } from './managed-mobile';
 import { recordRuntimeRequestDirectory } from './directoryRequests';
 import { getActiveRelayTunnel } from './relay/runtime-tunnel';
 import { TUNNEL_PARSE_BASE } from './relay/tunnel-payloads';
@@ -353,6 +354,7 @@ export const setRuntimeRequestObserver = (observer: RuntimeRequestObserver | nul
 };
 
 export const runtimeFetch = async (rawInput: string | URL | Request, init: RuntimeFetchOptions = {}): Promise<Response> => {
+  const managed = managedRuntime();
   const { query, directory, isCurrentVisit, ...ownInit } = init;
   const input = rawInput;
   const requestInit = withRemoteDirectory(input, ownInit, directory);
@@ -391,7 +393,9 @@ export const runtimeFetch = async (rawInput: string | URL | Request, init: Runti
     scopeHeaders = headers;
     method = String(requestInit.method ?? request?.method ?? 'GET').toUpperCase();
     const credentials = requestInit.credentials ?? request?.credentials ?? 'same-origin';
-    if (onUploadProgress && body instanceof Blob && globalThis.XMLHttpRequest != null
+    if (managed && shouldAttachRuntimeAuth(resolvedInput)) {
+      doFetch = () => managed.send(new Request(resolvedInput, networkInit));
+    } else if (onUploadProgress && body instanceof Blob && globalThis.XMLHttpRequest != null
       && !isVSCodeBootstrapPresent() && /^https?:/i.test(new URL(url, globalThis.window?.location?.href).protocol)
       && (networkInit?.redirect ?? request?.redirect ?? 'follow') === 'follow'
       && (requestInit.mode ?? request?.mode ?? 'cors') === 'cors' && credentials !== 'omit'
@@ -433,6 +437,8 @@ export const runtimeFetch = async (rawInput: string | URL | Request, init: Runti
 
   const hasSignal = requestInit.signal != null || input instanceof Request;
 
+  if (managed !== managedRuntime()) throw new DOMException('Runtime changed', 'AbortError');
+  if (managed) return doFetch();
   const key = coalesceReadKey(method, url, hasSignal, scopeHeaders);
   if (!key) return doFetch();
 
@@ -468,9 +474,13 @@ export const installRuntimeFetchBridge = (): void => {
 
   const originalFetch = window.fetch.bind(window);
   fetchBypassingRuntimeBridgeImpl = originalFetch;
-  const nativeFetch = (input: RequestInfo | URL, init?: RequestInit): Promise<Response> =>
-    originalFetch(input, credentialRedirectPolicy(input, init));
   installedRuntimeFetchBridge = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const managed = managedRuntime();
+    const nativeFetch = (target: RequestInfo | URL, options?: RequestInit): Promise<Response> => {
+      if (managed !== managedRuntime()) return Promise.reject(new DOMException('Runtime changed', 'AbortError'));
+      if (managed && shouldAttachRuntimeAuth(target)) return managed.send(new Request(target, options));
+      return originalFetch(target, credentialRedirectPolicy(target, options));
+    };
     const relayResponse = await tryRelayFetch(input, init ?? {});
     if (relayResponse) return relayResponse;
     if (isRuntimeRelayPending() && isRuntimeApiInput(input)) {

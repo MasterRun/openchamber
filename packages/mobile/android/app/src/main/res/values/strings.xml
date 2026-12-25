@@ -26,4 +26,11 @@
     <string name="voice_conversation">Voice conversation</string>
     <string name="voice_end">End conversation</string>
     <string name="dictation_recording">Recording dictation</string>
+    <string name="proxy_login_title">Secure sign-in</string>
+    <string name="proxy_login_close">Close</string>
+    <string name="proxy_login_retry">Try again</string>
+    <string name="proxy_login_error_title">Couldn\'t load sign-in</string>
+    <string name="proxy_login_error_failed">The sign-in page didn\'t respond. Check the connection or proxy, then try again.</string>
+    <string name="proxy_login_error_blocked">The sign-in page tried to open an untrusted address, so it was blocked.</string>
+    <string name="proxy_login_error_ssl">The sign-in page\'s certificate couldn\'t be verified.</string>
 </resources>

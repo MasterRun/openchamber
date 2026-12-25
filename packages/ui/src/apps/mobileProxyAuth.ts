@@ -71,7 +71,7 @@ export const classifyProxyResponse = (target: ProxyTarget, phase: ProxyPhase, re
   const mime = response.contentType?.split(';')[0]?.trim().toLowerCase();
   if (status === 200 && mime === 'text/html' && samePage(url, login)) return { kind: 'proxy-login' };
   if (url.href !== endpoint.href) return { kind: 'manual' };
-  if ([301, 302, 303, 307, 308].includes(status) && location && samePage(httpsUrl(location, url), login)) {
+  if ([301, 302, 303, 307, 308, 401, 403].includes(status) && location && samePage(httpsUrl(location, url), login)) {
     return { kind: 'proxy-login' };
   }
   if (status >= 500) return { kind: 'unavailable' };
@@ -91,8 +91,9 @@ export const classifyProxyResponse = (target: ProxyTarget, phase: ProxyPhase, re
   return { kind: 'manual' };
 };
 
-type LoginOutcome = 'recheck-health' | 'paused' | 'stale' | 'manual';
-type OpenLogin = () => Promise<{ status: 'returned' | 'cancelled' }>;
+type LoginOutcome = 'recheck-health' | 'paused' | 'stale' | 'manual' | 'blocked' | 'failed';
+export type LoginStatus = 'returned' | 'cancelled' | 'blocked' | 'failed';
+type OpenLogin = () => Promise<{ status: LoginStatus }>;
 
 // One coordinator per mobile shell. Begin on selection/edit, not per request.
 export const createProxyAuthCoordinator = () => {
@@ -129,6 +130,7 @@ export const createProxyAuthCoordinator = () => {
         const result = await open();
         if (!isCurrent()) return;
         if (result.status === 'cancelled') cancel();
+        else if (result.status === 'blocked' || result.status === 'failed') finish?.(result.status);
         else finish?.(result.status === 'returned' ? 'recheck-health' : 'manual');
       }).catch(() => finish?.('manual'));
       return flight;

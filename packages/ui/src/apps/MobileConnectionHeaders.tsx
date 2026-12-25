@@ -3,6 +3,7 @@ import React from 'react';
 import { Icon } from '@/components/icon/Icon';
 import { Button } from '@/components/ui/button';
 import { useI18n } from '@/lib/i18n';
+import { generateUuid } from '@/lib/uuid';
 
 import { type MobileHeaderDraft } from './mobileRequestHeaders';
 import { mobileConnectionInputClass, mobileInputKeyboardProps } from './mobileConnectionUi';
@@ -51,7 +52,7 @@ export const MobileConnectionHeaders: React.FC<{
           </Button>
         </div>
       ))}
-      <Button type="button" variant="outline" onClick={() => onChange([...value, { id: crypto.randomUUID(), name: '', value: '' }])}>
+      <Button type="button" variant="outline" onClick={() => onChange([...value, { id: generateUuid(), name: '', value: '' }])}>
         <Icon name="add" className="size-4" />
         {t('settings.remoteInstances.direct.headers.actions.add')}
       </Button>

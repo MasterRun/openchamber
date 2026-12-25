@@ -26,7 +26,8 @@ describe('proxy boundary', () => {
     }
     expect(classifyProxyResponse(target, 'session', redirect).kind).toBe('manual');
     expect(classifyProxyResponse(target, 'health', { ...page, status: 500 }).kind).toBe('manual');
-    expect(classifyProxyResponse(target, 'health', { ...redirect, status: 401 }).kind).toBe('manual');
+    expect(classifyProxyResponse(target, 'health', { ...redirect, status: 401 }).kind).toBe('proxy-login');
+    expect(classifyProxyResponse(target, 'health', { ...redirect, status: 403 }).kind).toBe('proxy-login');
   });
 
   test('requires OpenChamber liveness and preserves an existing identity binding', () => {
@@ -77,6 +78,14 @@ describe('proxy login generation', () => {
     expect(await first).toBe('recheck-health');
     expect(await generation.authenticate(open)).toBe('manual');
     expect(calls).toBe(1);
+  });
+
+  test('blocked navigation and page failure do not pause the next attempt', async () => {
+    for (const status of ['blocked', 'failed'] as const) {
+      const coordinator = createProxyAuthCoordinator();
+      expect(await coordinator.begin('a').authenticate(async () => ({ status }))).toBe(status);
+      expect(await coordinator.begin('a').authenticate(async () => ({ status: 'returned' }))).toBe('recheck-health');
+    }
   });
 
   test('cancelling pauses only that instance across automatic selection until manual resumption', async () => {

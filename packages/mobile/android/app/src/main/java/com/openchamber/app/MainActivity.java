@@ -32,6 +32,7 @@ public class MainActivity extends BridgeActivity {
 
     /** Null when the WebView has no web message listener; the page then offers no save. */
     private PictureSaveChannel pictureSave;
+    ProxyLoginChannel proxyLogin;
 
     /**
      * Reading a share means file I/O and base64. One reader for the whole process keeps shares in
@@ -76,6 +77,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(DictationHoldPlugin.class);
         registerPlugin(WindowLayoutPlugin.class);
         registerPlugin(RuntimeWebSocketPlugin.class);
+        registerPlugin(ProxyLoginPlugin.class);
         registerPlugin(WidgetBridgePlugin.class);
         registerPlugin(MobileDevTunnelPlugin.class);
         registerPlugin(SharedFilesPlugin.class);
@@ -216,7 +218,13 @@ public class MainActivity extends BridgeActivity {
         getBridge().getWebView().setWebChromeClient(new CameraCaptureChromeClient(getBridge()));
         // Before the first page commits, so the app's document gets window.ocPictureSave.
         pictureSave = PictureSaveChannel.install(this, getBridge().getWebView(), getBridge().getLocalUrl());
+        proxyLogin = ProxyLoginChannel.install(this, getBridge().getWebView(), getBridge().getLocalUrl());
         keepKeyboardFromPaddingTheWebView();
+    }
+
+    @Override public void onDestroy() {
+        if (proxyLogin != null) proxyLogin.destroy();
+        super.onDestroy();
     }
 
     @Override

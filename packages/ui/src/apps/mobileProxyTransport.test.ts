@@ -58,13 +58,13 @@ test('concurrent resume shares one login and rechecks identity and session; no u
     const transport = createProxyTransport(plugin);
     const pending = transport.run(instance);
     expect(transport.run(instance)).toBe(pending);
-    expect(await pending).toEqual({ kind: 'runtime-unavailable', serverId: 'a' });
+    expect(await pending).toEqual({ kind: 'runtime-unavailable', serverId: 'a', detail: 'http-200' });
     expect(calls).toEqual(['health', 'open', 'health', 'session']);
   }
 });
 
 test('activation requires both a managed adapter and strict native readiness on session', async () => {
-  const { plugin } = fixture(live, { ...ready, runtimeReady: false }, live, { ...ready, runtimeReady: true });
+  const { plugin } = fixture(live, { ...ready, runtimeReady: false }, live, { ...ready, runtimeReady: true, lease: 'visit' });
   let activations = 0;
   const transport = createProxyTransport(plugin, () => { activations++; return true; });
   expect((await transport.run(instance)).kind).toBe('runtime-unavailable');

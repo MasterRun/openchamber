@@ -1,3 +1,5 @@
+import { setManagedRuntime } from './managed-mobile';
+import type { ManagedRuntime } from './managed-runtime';
 import { readInjectedRuntimeApiBaseUrl, refreshRuntimeUrlAuthToken, setRuntimeAuthEndpoint } from '@/lib/runtime-auth';
 import { configureRuntimeUrlResolver } from '@/lib/runtime-url';
 import { isVSCodeBootstrapPresent } from '@/lib/vscodeBootstrap';
@@ -155,11 +157,13 @@ export const initializeRuntimeEndpoint = (options: { apiBaseUrl?: string | null;
   activeRuntimeKey = explicitRuntimeKey || (isLocal ? 'local' : normalizeRuntimeUrlKey(apiBaseUrl || sameOriginBaseUrl));
 };
 
-export const switchRuntimeEndpoint = (options: { apiBaseUrl: string; clientToken?: string | null; runtimeKey?: string | null; requestHeaders?: Record<string, string> | null; relay?: RelayRuntimeDescriptor | null; keepRelay?: boolean; sshForwarded?: boolean }): void => {
+export const switchRuntimeEndpoint = (options: { apiBaseUrl: string; managed?: ManagedRuntime; clientToken?: string | null; runtimeKey?: string | null; requestHeaders?: Record<string, string> | null; relay?: RelayRuntimeDescriptor | null; keepRelay?: boolean; sshForwarded?: boolean }): void => {
   const apiBaseUrl = options.apiBaseUrl.trim();
   const previousApiBaseUrl = getRuntimeApiBaseUrl();
   const previousRuntimeKey = getRuntimeKey();
   const runtimeKey = options.runtimeKey?.trim() || normalizeRuntimeUrlKey(apiBaseUrl);
+  if (options.managed && (options.managed.baseUrl !== apiBaseUrl || runtimeKey !== `proxy:${options.managed.binding.instanceId}`
+    || options.clientToken || options.requestHeaders || options.relay)) throw new Error('Invalid managed endpoint');
   const runtimeChanged = runtimeKey !== previousRuntimeKey;
   const sameEndpoint = apiBaseUrl === previousApiBaseUrl && runtimeKey === previousRuntimeKey;
   const sshForwarded = options.sshForwarded ?? (sameEndpoint && isSshForwardedRuntime());
@@ -168,6 +172,7 @@ export const switchRuntimeEndpoint = (options: { apiBaseUrl: string; clientToken
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent<RuntimeEndpointChangedDetail>(RUNTIME_ENDPOINT_WILL_CHANGE_EVENT, { detail }));
   }
+  setManagedRuntime(options.managed);
   activeApiBaseUrl = apiBaseUrl;
   activeRuntimeKey = runtimeKey;
   if (runtimeChanged) instanceGeneration += 1;

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { generateUuid } from '@/lib/uuid';
 
 const headerValuesSchema = z.record(z.string(), z.string());
 export const mobileRequestHeadersSchema = z.object({
@@ -10,7 +11,7 @@ export type MobileRequestHeaders = z.infer<typeof mobileRequestHeadersSchema>;
 export type MobileHeaderDraft = { id: string; name: string; value: string };
 
 export const createMobileHeaderDrafts = (values: Record<string, string> = {}): MobileHeaderDraft[] =>
-  Object.entries(values).map(([name, value]) => ({ id: crypto.randomUUID(), name, value }));
+  Object.entries(values).map(([name, value]) => ({ id: generateUuid(), name, value }));
 
 export const buildMobileHeaderValues = (drafts: Pick<MobileHeaderDraft, 'name' | 'value'>[]): Record<string, string> => {
   const headers = new Headers();

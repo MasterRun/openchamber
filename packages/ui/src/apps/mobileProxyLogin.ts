@@ -1,8 +1,41 @@
-import { registerPlugin } from '@capacitor/core';
+import { Capacitor, registerPlugin } from '@capacitor/core';
+import { androidProxyChannel, androidProxyPlugin } from './mobileProxyAndroid';
+import { managedRuntime } from '../lib/managed-mobile';
+import { createManagedRuntime, type ManagedPlugin } from '../lib/managed-runtime';
+import { useAuthSessionStore } from '../lib/runtime-auth-expiry';
+import { switchRuntimeEndpoint } from '../lib/runtime-switch';
+import { resumeAutoConnect } from './mobileAutoConnectGate';
 
 import { createProxyTransport, type ProxyLoginPlugin, type ProxyResult } from './mobileProxyTransport';
 
-export const proxyLogin = createProxyTransport(registerPlugin<ProxyLoginPlugin>('ProxyLogin'));
+const channel = Capacitor.getPlatform() === 'android' ? androidProxyChannel() : undefined;
+const plugin = channel ? androidProxyPlugin(channel) : registerPlugin<ProxyLoginPlugin & ManagedPlugin>('ProxyLogin');
+export const proxyLogin = createProxyTransport(plugin, async ({ id, proxy, expectedServerId }, lease, signal, isCurrent) => {
+  const native = Capacitor.isPluginAvailable('ProxyLogin');
+  if (!lease || (!channel && !native)) return false;
+  const current = managedRuntime();
+  if (current?.binding.instanceId === id && current.binding.lease === lease && !current.signal.aborted) return true;
+  const managed = createManagedRuntime(plugin, { instanceId: id, lease }, proxy.baseUrl, () => {
+    if (managedRuntime() === managed) useAuthSessionStore.getState().markExpired();
+  });
+  if (!await managed.verify(expectedServerId, signal) || !isCurrent()) {
+    managed.close();
+    return false;
+  }
+  resumeAutoConnect();
+  switchRuntimeEndpoint({ apiBaseUrl: proxy.baseUrl, runtimeKey: `proxy:${id}`, managed });
+  return managedRuntime() === managed;
+});
+
+export const proxyResumeOutcome = (result: ProxyResult, warm: boolean) => {
+  if (result.kind === 'connected' || result.kind === 'stale') return 'unchanged';
+  if (result.kind === 'unavailable' && warm && managedRuntime()?.signal.aborted === false) return 'unchanged';
+  if (result.kind === 'session-locked' || result.kind === 'client-required') return 'needs-login';
+  if (result.kind === 'identity-mismatch') return 'identity-mismatch';
+  return 'proxy-blocked';
+};
+
+export const proxyDetail = (detail?: string) => (detail ? ` [${detail}]` : '');
 
 export const proxyText = (locale: string) => {
   const zh = locale?.startsWith('zh');
@@ -14,8 +47,10 @@ export const proxyText = (locale: string) => {
     inactive: zh ? '请先断开当前实例，再修改代理设置。' : 'Disconnect this instance before changing its proxy settings.',
     result: (kind: ProxyResult['kind']) => {
       switch (kind) {
+        case 'blocked': return zh ? '登录跳转或响应不符合信任规则，请核对登录地址。' : 'Sign-in navigation or response blocked. Check the login URL.';
+        case 'failed': return zh ? '登录页加载失败，请检查网络后重试。' : 'Sign-in page failed to load. Check the connection and retry.';
         case 'paused': return zh ? '已暂停自动登录，请手动连接。' : 'Automatic sign-in paused. Connect manually to resume.';
-        case 'runtime-unavailable': return zh ? '已验证会话，受管连接尚未就绪。' : 'Session verified. Managed connection is not ready.';
+        case 'runtime-unavailable': return zh ? '登录已通过，但无法验证 OpenChamber 业务接口。' : 'Signed in, but the OpenChamber API check failed.';
         case 'write-unknown': return zh ? '提交结果未知。请重新连接以检查会话。' : 'Submission outcome unknown. Reconnect to check the session.';
         case 'identity-mismatch': return zh ? '服务器身份不匹配。' : 'Server identity mismatch.';
         case 'rate-limited': return zh ? '登录次数受限，请稍后再试。' : 'Too many attempts. Try again later.';

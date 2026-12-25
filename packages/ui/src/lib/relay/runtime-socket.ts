@@ -1,3 +1,4 @@
+import { managedRuntime } from '../managed-mobile';
 import { getActiveRelayTunnel } from './runtime-tunnel';
 import { wsUrlToTunnelPath } from './tunnel-payloads';
 import { wrapBrowserWebSocket, type RelayTunnelWebSocket } from './tunnel-client';
@@ -10,6 +11,11 @@ export const openRuntimeWebSocket = (url: string, protocols?: string[]): RelayTu
   const relay = getActiveRelayTunnel();
   if (relay) {
     return relay.openWebSocket(wsUrlToTunnelPath(url), protocols);
+  }
+  const managed = managedRuntime();
+  if (managed) {
+    if (managed.signal.aborted || !url.startsWith('wss://') || !nativeWebSocketHeaders(url, `${managed.baseUrl}/api/`, {})) throw new Error('Invalid socket target');
+    return openNativeWebSocket(url, {}, protocols, undefined, managed.binding);
   }
   const headers = getRuntimeExtraHeadersSync();
   if (Object.keys(headers).length > 0 && isCapacitorApp()) {

@@ -1,3 +1,4 @@
+import { managedRuntime } from './managed-mobile';
 import { getRuntimeUrlResolver } from './runtime-url';
 import { notificationPropertiesSchema } from './notifications/notificationShapes';
 import { runtimeFetch } from './runtime-fetch';
@@ -720,7 +721,7 @@ const connect = () => {
   cleanupSource();
 
   const canControlBrowser = canDriveBrowserPage();
-  if (isDesktopShell() || isRelayModeActive() || (Object.keys(getRuntimeExtraHeadersSync()).length > 0 && isCapacitorApp())) {
+  if (managedRuntime() || isDesktopShell() || isRelayModeActive() || (Object.keys(getRuntimeExtraHeadersSync()).length > 0 && isCapacitorApp())) {
     connectFetchStream(canControlBrowser);
     return;
   }

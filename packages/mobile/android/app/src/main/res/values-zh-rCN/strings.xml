@@ -20,4 +20,11 @@
     <string name="voice_conversation">语音对话</string>
     <string name="voice_end">结束对话</string>
     <string name="dictation_recording">正在录制语音输入</string>
+    <string name="proxy_login_title">安全登录</string>
+    <string name="proxy_login_close">关闭</string>
+    <string name="proxy_login_retry">重试</string>
+    <string name="proxy_login_error_title">无法打开登录页面</string>
+    <string name="proxy_login_error_failed">登录页面没有响应，请检查网络或代理后重试。</string>
+    <string name="proxy_login_error_blocked">登录页面尝试跳转到不受信任的地址，已阻止。</string>
+    <string name="proxy_login_error_ssl">无法验证登录页面的证书。</string>
 </resources>

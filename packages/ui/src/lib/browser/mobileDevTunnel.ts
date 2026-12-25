@@ -5,6 +5,7 @@ import { openRuntimeWebSocket } from '@/lib/relay/runtime-socket';
 import type { RelayTunnelWebSocket } from '@/lib/relay/tunnel-client';
 import { getRuntimeApiBaseUrl } from '@/lib/runtime-switch';
 import { getRuntimeUrlResolver } from '@/lib/runtime-url';
+import { generateUuid } from '@/lib/uuid';
 
 const eventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('connect'), id: z.string(), connectionId: z.string() }),
@@ -130,7 +131,7 @@ export const openMobileDevTunnel = async (path: string, onStopped: () => void): 
   }
   await listener;
   if (opened !== generation) throw new Error('Runtime changed');
-  const id = crypto.randomUUID();
+  const id = generateUuid();
   const tunnel: Tunnel = { id, path, connections: new Map(), onStopped };
   tunnels.set(id, tunnel);
   try {

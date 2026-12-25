@@ -1,3 +1,4 @@
+import { managedRuntime } from './managed-mobile';
 import { isCapacitorApp } from './platform';
 import { getRuntimeExtraHeadersSync } from './runtime-auth';
 import { getRuntimeApiBaseUrl } from './runtime-switch';
@@ -7,7 +8,7 @@ const androidShellBlocksPlainHttpMedia = (): boolean =>
   window.location.protocol === 'https:' && getRuntimeApiBaseUrl().startsWith('http:');
 
 export const runtimeAssetsNeedFetch = (): boolean =>
-  isRelayModeActive()
+  Boolean(managedRuntime()) || isRelayModeActive()
   || (isCapacitorApp() && (Object.keys(getRuntimeExtraHeadersSync()).length > 0 || androidShellBlocksPlainHttpMedia()));
 
 export class AssetTooLargeError extends Error {

@@ -57,6 +57,15 @@
                 android:resource="@xml/shortcuts" />
         </activity>
 
+        <!-- Full-screen host for the isolated sign-in WebView. Not exported; only the app's
+             own proxy-auth flow starts it, and it returns to MainActivity when done. -->
+        <activity
+            android:name=".ProxyLoginActivity"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|navigation"
+            android:exported="false"
+            android:theme="@style/AppTheme.ProxyLogin"
+            android:windowSoftInputMode="adjustResize" />
+
         <!-- The Dictate quick action's only way in. Unexported, so another app cannot start it;
              the launcher starts shortcuts as this app, which may. MainActivity starts the
              microphone only for an intent addressed to this alias (DictateShortcut.java). -->

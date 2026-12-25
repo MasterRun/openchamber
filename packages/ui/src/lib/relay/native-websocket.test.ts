@@ -38,6 +38,16 @@ describe('native runtime WebSocket', () => {
     }
     expect(nativeWebSocketHeaders('wss://old/base/api/terminal', 'https://new/base/', headers)).toBeNull();
   });
+  test('managed socket hands native code the instance lease without browser credentials', async () => {
+    const f = fixture();
+    const managed = { instanceId: 'phone', lease: 'visit' };
+    const url = 'wss://host:9443/oc/api/terminal/ws';
+    const socket = openNativeWebSocket(url, {}, [], f.plugin, managed);
+    await flush();
+    expect(f.opened[0]).toMatchObject({ url, headers: {}, managed });
+    socket.close();
+    await flush();
+  });
   test('delivers text and binary frames and preserves typed-array byte ranges', async () => {
     const f = fixture();
     const socket = openNativeWebSocket('wss://host/api/terminal', { 'X-Proxy': 'secret' }, ['terminal'], f.plugin);

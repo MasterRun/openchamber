@@ -41,10 +41,19 @@ public class RuntimeWebSocketPlugin extends Plugin {
             return;
         }
         try {
+            boolean managed = call.getData().has("managed");
+            JSObject binding = call.getObject("managed");
+            ProxyRuntime runtime = managed ? ((MainActivity) getActivity()).proxyLogin.socketRuntime(
+                binding.getString("instanceId"), binding.getString("lease")) : null;
+            if (managed && (!url.startsWith("wss://") || runtime.partition.scope.runtime("https://" + url.substring(6)) == null)) {
+                call.reject("Invalid WebSocket request");
+                return;
+            }
             Request.Builder request = new Request.Builder().url(url);
             JSObject headers = call.getObject("headers", new JSObject());
             Iterator<String> names = headers.keys();
             while (names.hasNext()) {
+                if (managed) throw new IllegalArgumentException();
                 String name = names.next();
                 request.header(name, headers.getString(name));
             }
@@ -56,7 +65,7 @@ public class RuntimeWebSocketPlugin extends Plugin {
                 for (int i = 0; i < values.length; i++) values[i] = protocols.getString(i);
                 request.header("Sec-WebSocket-Protocol", String.join(", ", values));
             }
-            WebSocket socket = client.newWebSocket(request.build(), new WebSocketListener() {
+            WebSocketListener listener = new WebSocketListener() {
                 @Override public void onOpen(WebSocket ws, Response response) {
                     synchronized (RuntimeWebSocketPlugin.this) {
                         if (sockets.get(id) != ws) { ws.cancel(); return; }
@@ -83,13 +92,15 @@ public class RuntimeWebSocketPlugin extends Plugin {
                     ws.close(code, reason);
                 }
                 @Override public void onClosed(WebSocket ws, int code, String reason) {
+                    if (runtime != null) runtime.remove(ws);
                     synchronized (RuntimeWebSocketPlugin.this) {
                         if (!sockets.remove(id, ws)) return;
                         opened.remove(id);
-                        emitClose(id, code, reason);
+                        emitClose(id, code, managed ? "" : reason);
                     }
                 }
                 @Override public void onFailure(WebSocket ws, Throwable error, Response response) {
+                    if (runtime != null) runtime.remove(ws);
                     synchronized (RuntimeWebSocketPlugin.this) {
                         if (!sockets.remove(id, ws)) return;
                         opened.remove(id);
@@ -98,7 +109,8 @@ public class RuntimeWebSocketPlugin extends Plugin {
                         emitClose(id, 1006, "");
                     }
                 }
-            });
+            };
+            WebSocket socket = runtime == null ? client.newWebSocket(request.build(), listener) : runtime.open(request.build(), listener);
             sockets.put(id, socket);
             call.resolve();
         } catch (Exception error) {
