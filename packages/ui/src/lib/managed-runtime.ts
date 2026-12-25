@@ -3,6 +3,12 @@ import { z } from 'zod';
 const version = z.object({
   status: z.literal('ok'), openchamberVersion: z.string().trim().min(1), serverId: z.string().optional(),
 });
+const clientSession = z.object({
+  authenticated: z.literal(true),
+  scope: z.literal('client'),
+  locked: z.boolean().optional(),
+  clientAuthRequired: z.boolean().optional(),
+}).refine((session) => session.locked !== true && session.clientAuthRequired !== true);
 
 type Binding = { instanceId: string; lease: string };
 type Stream = Binding & { id: string };
@@ -98,6 +104,16 @@ export const createManagedRuntime = (plugin: ManagedPlugin, binding: Binding, ba
   const verify = async (expectedServerId: string | undefined, signal: AbortSignal): Promise<boolean> => {
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
     try {
+      const sessionResponse = await send(new Request(baseUrl + '/auth/session', {
+        headers: { Accept: 'application/json', 'Cache-Control': 'no-store' }, signal: deadline,
+      }));
+      const sessionMime = sessionResponse.headers.get('Content-Type')?.split(';')[0]?.trim().toLowerCase();
+      if (sessionResponse.status !== 200 || sessionMime !== 'application/json') {
+        await sessionResponse.body?.cancel();
+        return false;
+      }
+      const session = clientSession.safeParse(await sessionResponse.json());
+      if (!session.success || deadline.aborted || closed) return false;
       const response = await send(new Request(baseUrl + '/api/version', {
         headers: { Accept: 'application/json', 'Cache-Control': 'no-store' }, signal: deadline,
       }));

@@ -842,7 +842,8 @@ function MobileAppContent({ apis, hasRuntimeEndpoint }: MobileAppProps & { hasRu
       lastNativeResumeSyncEventAtRef.current = now;
       window.dispatchEvent(new Event('openchamber:system-resume'));
     }
-    const outcome = await resumeMobileConnection(warm, stillCurrent);
+    let proxyReason: MobileConnectionNotice['reason'];
+    const outcome = await resumeMobileConnection(warm, stillCurrent, (reason) => { proxyReason = reason; });
     if (outcome === 'switched' || outcome === 'retained' || outcome === 'superseded' || !stillCurrent()) return;
     if (outcome === 'unchanged') {
       void initializeApp();
@@ -853,9 +854,9 @@ function MobileAppContent({ apis, hasRuntimeEndpoint }: MobileAppProps & { hasRu
       if (agentsCount === 0) void loadAgents({ source: 'mobileApp:nativeResume' });
     } else if (outcome !== 'unreachable' || !hasReachedCurrentServer()) {
       if (outcome === 'needs-login' || outcome === 'relay-limit' || outcome === 'proxy-blocked') {
-        setAutoConnectNotice({ kind: outcome === 'needs-login' ? 'auth-expired' : outcome, label: getAutoConnectTargetLabel() ?? '' });
+        setAutoConnectNotice({ kind: outcome === 'needs-login' ? 'auth-expired' : outcome, label: getAutoConnectTargetLabel() ?? '', reason: proxyReason });
       }
-      logMobileConnectEvent('resume:disconnect', { reason: outcome });
+      logMobileConnectEvent('resume:disconnect', { reason: outcome, proxyReason });
       switchRuntimeEndpoint({ apiBaseUrl: '', clientToken: null, runtimeKey: MOBILE_DISCONNECTED_RUNTIME_KEY });
       setConnectionEpoch((value) => value + 1);
     }
@@ -950,14 +951,12 @@ function MobileAppContent({ apis, hasRuntimeEndpoint }: MobileAppProps & { hasRu
       switchRuntimeEndpoint({ apiBaseUrl: '', clientToken: null, runtimeKey: MOBILE_DISCONNECTED_RUNTIME_KEY });
       setConnectionEpoch((value) => value + 1);
     };
-    void reprobeActiveConnection().then(async (outcome) => {
+    let proxyReason: MobileConnectionNotice['reason'];
+    void reprobeActiveConnection({ onProxyBlocked: (reason) => { proxyReason = reason; } }).then(async (outcome) => {
       if (cancelled) return;
       if (outcome === 'switched' || outcome === 'unchanged') return;
       const label = getAutoConnectTargetLabel();
-      if (outcome === 'proxy-blocked') {
-        dropToConnectScreen({ kind: 'proxy-blocked', label: label ?? '' });
-        return;
-      }
+      if (outcome === 'proxy-blocked') return dropToConnectScreen({ kind: 'proxy-blocked', label: label ?? '', reason: proxyReason });
       if (outcome === 'needs-login') {
         dropToConnectScreen({ kind: 'auth-expired', label: label ?? '' });
         return;

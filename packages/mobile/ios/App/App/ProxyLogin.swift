@@ -439,10 +439,11 @@ private final class LoginRequest: NSObject, @preconcurrency URLSessionDataDelega
             for (name, raw) in headers {
                 guard let value = raw as? String, !value.contains("\r"), !value.contains("\n") else { return finish(nil) }
                 if ["accept", "content-type", "range", "if-none-match", "if-match", "last-event-id", "x-requested-with",
-                    "x-opencode-directory", "x-opencode-directory-encoding", "x-openchamber-surface", "x-openchamber-provider",
+                    "x-opencode-directory", "x-opencode-directory-encoding", "x-opencode-capabilities", "x-openchamber-surface", "x-openchamber-provider",
                     "x-openchamber-model", "x-openchamber-part-shells", "x-openchamber-settings-global",
                     "x-openchamber-roots-only", "x-openchamber-machine-head",
-                    "accept-language", "if-modified-since", "if-unmodified-since", "if-range", "cache-control"].contains(name.lowercased()) {
+                    "accept-language", "if-modified-since", "if-unmodified-since", "if-range", "cache-control",
+                    "ngrok-skip-browser-warning"].contains(name.lowercased()) {
                     request.setValue(value, forHTTPHeaderField: name)
                 }
             }
@@ -541,7 +542,7 @@ private final class LoginRequest: NSObject, @preconcurrency URLSessionDataDelega
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
-        guard current, let http = response as? HTTPURLResponse, http.url == endpoint else {
+        guard current, let http = response as? HTTPURLResponse, Self.sameEndpoint(http.url, endpoint) else {
             completionHandler(.cancel)
             return finish(nil)
         }
@@ -619,6 +620,34 @@ private final class LoginRequest: NSObject, @preconcurrency URLSessionDataDelega
         }
         result["json"] = safe
         finish(result)
+    }
+
+    private static func sameEndpoint(_ response: URL?, _ requested: URL) -> Bool {
+        guard let response,
+              let actual = URLComponents(url: response, resolvingAgainstBaseURL: false),
+              let expected = URLComponents(url: requested, resolvingAgainstBaseURL: false),
+              actual.scheme?.lowercased() == "https", expected.scheme?.lowercased() == "https",
+              let actualHost = actual.host?.lowercased(), let expectedHost = expected.host?.lowercased(),
+              !actualHost.isEmpty, actualHost == expectedHost,
+              (actual.port ?? 443) == (expected.port ?? 443),
+              actual.user == nil, actual.password == nil, actual.fragment == nil,
+              (actual.percentEncodedPath.isEmpty ? "/" : actual.percentEncodedPath)
+                == (expected.percentEncodedPath.isEmpty ? "/" : expected.percentEncodedPath),
+              let actualQuery = canonicalQuery(actual), let expectedQuery = canonicalQuery(expected) else { return false }
+        return actualQuery == expectedQuery
+    }
+
+    private static func canonicalQuery(_ components: URLComponents) -> [[String]]? {
+        guard let raw = components.percentEncodedQuery, !raw.isEmpty else { return [] }
+        var items: [[String]] = []
+        for field in raw.split(separator: "&", omittingEmptySubsequences: false) {
+            let parts = field.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            let name = String(parts[0]).removingPercentEncoding
+            let value = parts.count == 2 ? String(parts[1]).removingPercentEncoding : ""
+            guard let name, let value else { return nil }
+            items.append([name, value])
+        }
+        return items.sorted { left, right in left[0] == right[0] ? left[1] < right[1] : left[0] < right[0] }
     }
 
     private func classification(_ json: [String: Any], status: Int?) -> [String: Any]? {

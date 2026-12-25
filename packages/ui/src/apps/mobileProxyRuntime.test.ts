@@ -50,6 +50,10 @@ test('Android channel checks both sessions, reads the API, streams events and re
       if (msg.op === 'fetch') {
         expect(msg.headers.authorization).toBeUndefined();
         expect(msg.headers.cookie).toBeUndefined();
+        if (msg.url === baseUrl + '/auth/session') {
+          chunks.push(JSON.stringify({ authenticated: true, scope: 'client' }));
+          return reply({ status: 200, headers: { 'content-type': 'application/json' }, empty: false });
+        }
         if (msg.url === baseUrl + '/api/version') {
           chunks.push(JSON.stringify(version));
           return reply({ status: 200, headers: { 'content-type': 'application/json' }, empty: false });
@@ -57,6 +61,12 @@ test('Android channel checks both sessions, reads the API, streams events and re
         if (msg.method === 'POST') {
           expect(atob(msg.body)).toBe('payload');
           return reply({ status: 204, headers: {}, empty: true });
+        }
+        if (msg.url.startsWith(baseUrl + '/api/session/ses_1/message')) {
+          expect(msg.headers['x-opencode-capabilities']).toBe('experimental-media-uri');
+          expect(msg.headers['x-opencode-directory']).toBe(encodeURIComponent('/repo'));
+          chunks.push(JSON.stringify({ data: [] }));
+          return reply({ status: 200, headers: { 'content-type': 'application/json' }, empty: false });
         }
         expect(msg.url).toBe(baseUrl + '/api/openchamber/events?surface=mobile');
         chunks.push('data: first\n\n', 'data: second\n\n');
@@ -85,24 +95,54 @@ test('Android channel checks both sessions, reads the API, streams events and re
     const events = await runtimeFetch('/api/openchamber/events', { query: { surface: 'mobile' } });
     expect(await events.text()).toBe('data: first\n\ndata: second\n\n');
     expect((await runtimeFetch('/api/message', { method: 'POST', body: 'payload' })).status).toBe(204);
+    const messages = await runtimeFetch('/api/session/ses_1/message', {
+      query: { limit: 50 }, headers: { 'x-opencode-capabilities': 'experimental-media-uri', 'x-opencode-directory': encodeURIComponent('/repo') },
+    });
+    expect(await messages.json()).toEqual({ data: [] });
   } finally {
     switchRuntimeEndpoint({ apiBaseUrl: '' });
   }
   expect(calls.at(-1)).toBe('release');
 });
 
-test('API verification rejects a login document, a changed instance and an expired lease', async () => {
+test('API verification rejects non-client sessions, a login document, a changed instance and an expired lease', async () => {
   let expired = 0;
   let releases = 0;
+  let requests: string[] = [];
+  const client = { authenticated: true, scope: 'client' };
   const plugin: ManagedPlugin = {
-    send: async () => ({ status: 200, headers: { 'content-type': 'text/html' } }),
+    send: async (input) => {
+      requests.push(input.url);
+      if (input.url.endsWith('/auth/session')) return { status: 200, json: client };
+      return { status: 200, headers: { 'content-type': 'text/html' } };
+    },
     read: async () => ({ done: true }), stop: async () => {}, releaseRuntime: async () => { releases++; },
   };
   const managed = createManagedRuntime(plugin, binding, baseUrl, () => { expired++; });
   const signal = new AbortController().signal;
   expect(await managed.verify('one', signal)).toBe(false);
-  plugin.send = async () => ({ status: 200, json: version });
+  expect(requests).toEqual([baseUrl + '/auth/session', baseUrl + '/api/version']);
+  for (const session of [
+    { authenticated: false, locked: true },
+    { authenticated: true, scope: 'tunnel' },
+    { authenticated: true, scope: 'client', locked: true },
+    { authenticated: true, scope: 'client', clientAuthRequired: true },
+  ]) {
+    requests = [];
+    plugin.send = async (input) => {
+      requests.push(input.url);
+      return input.url.endsWith('/auth/session') ? { status: 200, json: session } : { status: 200, json: version };
+    };
+    expect(await managed.verify('one', signal)).toBe(false);
+    expect(requests).toEqual([baseUrl + '/auth/session']);
+  }
+  requests = [];
+  plugin.send = async (input) => {
+    requests.push(input.url);
+    return { status: 200, json: input.url.endsWith('/auth/session') ? client : version };
+  };
   expect(await managed.verify('two', signal)).toBe(false);
+  expect(requests).toEqual([baseUrl + '/auth/session', baseUrl + '/api/version']);
   expect(await managed.verify('one', signal)).toBe(true);
   plugin.send = async () => ({ expired: true });
   expect(await managed.verify('one', signal)).toBe(false);

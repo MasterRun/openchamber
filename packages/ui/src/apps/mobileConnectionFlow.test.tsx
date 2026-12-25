@@ -9,8 +9,9 @@ import { getRuntimeExtraHeadersSync } from '@/lib/runtime-auth';
 import { adoptRelayTunnel } from '@/lib/relay/runtime-tunnel';
 import type { RelayTunnelClient } from '@/lib/relay/tunnel-client';
 import { switchRuntimeEndpoint } from '@/lib/runtime-switch';
-import { autoConnectLastInstance, findSavedConnectionByInstanceId, loadMobileConnectionHeaders, readConnections, useMobileConnection } from './mobileConnections';
-import { proxyLogin } from './mobileProxyLogin';
+import { createManagedRuntime } from '@/lib/managed-runtime';
+import { autoConnectLastInstance, findSavedConnectionByInstanceId, loadMobileConnectionHeaders, readConnections, reprobeActiveConnection, resumeMobileConnection, useMobileConnection } from './mobileConnections';
+import { proxyLogin, proxyText } from './mobileProxyLogin';
 
 const installDom = () => {
   const dom = new Window({ url: 'http://localhost' });
@@ -93,6 +94,35 @@ test('managed connection persists only policy and routes manual, password, cold 
     expect(requests).toEqual([]);
   } finally {
     clear.mockRestore();
+    run.mockRestore();
+    await unmount();
+  }
+});
+
+test('managed resume keeps the native failure reason for the connection notice', async () => {
+  const { connection, requests, unmount } = await mountConnectionHarness(() => Response.error());
+  const run = spyOn(proxyLogin, 'run').mockResolvedValue({ kind: 'runtime-unavailable', serverId: 'managed' });
+  try {
+    const url = 'https://app.example/oc';
+    const loginUrl = 'https://id.example/login';
+    await act(async () => connection().connect({ url, proxyLoginUrl: loginUrl }));
+    const saved = readConnections()[0];
+    const managed = createManagedRuntime({
+      send: async () => ({ status: 200, json: {} }),
+      read: async () => ({ done: true }),
+      stop: async () => {},
+      releaseRuntime: async () => {},
+    }, { instanceId: saved.id, lease: 'visit' }, url, () => {});
+    switchRuntimeEndpoint({ apiBaseUrl: url, runtimeKey: `proxy:${saved.id}`, managed });
+    let reprobeReason: string | undefined;
+    let resumeReason: string | undefined;
+    expect(await reprobeActiveConnection({ onProxyBlocked: (reason) => { reprobeReason = reason; } })).toBe('proxy-blocked');
+    expect(await resumeMobileConnection(false, () => true, (reason) => { resumeReason = reason; })).toBe('proxy-blocked');
+    expect(reprobeReason).toBe('runtime-unavailable');
+    expect(resumeReason).toBe('runtime-unavailable');
+    expect(proxyText('zh-CN').result('unavailable')).toBe('连接暂时不可用，请检查网络后重试。');
+    expect(requests).toEqual([]);
+  } finally {
     run.mockRestore();
     await unmount();
   }

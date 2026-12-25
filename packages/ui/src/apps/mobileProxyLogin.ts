@@ -27,11 +27,12 @@ export const proxyLogin = createProxyTransport(plugin, async ({ id, proxy, expec
   return managedRuntime() === managed;
 });
 
-export const proxyResumeOutcome = (result: ProxyResult, warm: boolean) => {
+export const proxyResumeOutcome = (result: ProxyResult, warm: boolean, onProxyBlocked?: (reason: ProxyResult['kind']) => void) => {
   if (result.kind === 'connected' || result.kind === 'stale') return 'unchanged';
   if (result.kind === 'unavailable' && warm && managedRuntime()?.signal.aborted === false) return 'unchanged';
   if (result.kind === 'session-locked' || result.kind === 'client-required') return 'needs-login';
   if (result.kind === 'identity-mismatch') return 'identity-mismatch';
+  onProxyBlocked?.(result.kind);
   return 'proxy-blocked';
 };
 
@@ -48,6 +49,7 @@ export const proxyText = (locale: string) => {
         case 'blocked': return zh ? '登录跳转或响应不符合信任规则，请核对登录地址。' : 'Sign-in navigation or response blocked. Check the login URL.';
         case 'failed': return zh ? '登录页加载失败，请检查网络后重试。' : 'Sign-in page failed to load. Check the connection and retry.';
         case 'paused': return zh ? '已暂停自动登录，请手动连接。' : 'Automatic sign-in paused. Connect manually to resume.';
+        case 'unavailable': return zh ? '连接暂时不可用，请检查网络后重试。' : 'Connection temporarily unavailable. Check your network and retry.';
         case 'runtime-unavailable': return zh ? '登录已通过，但无法验证 OpenChamber 业务接口。' : 'Signed in, but the OpenChamber API check failed.';
         case 'write-unknown': return zh ? '提交结果未知。请重新连接以检查会话。' : 'Submission outcome unknown. Reconnect to check the session.';
         case 'identity-mismatch': return zh ? '服务器身份不匹配。' : 'Server identity mismatch.';

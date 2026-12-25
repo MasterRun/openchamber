@@ -1128,7 +1128,7 @@ export const isActiveRuntimeConnection = (connection: MobileSavedConnection): bo
 
 type ReprobeOutcome = 'switched' | 'unchanged' | 'unreachable' | 'relay-limit' | 'needs-login' | 'no-connection' | 'identity-mismatch' | 'proxy-blocked';
 
-export const reprobeActiveConnection = async (options?: { fast?: boolean; warm?: boolean }): Promise<ReprobeOutcome> => {
+export const reprobeActiveConnection = async (options?: { fast?: boolean; warm?: boolean; onProxyBlocked?: (reason: ProxyResult['kind']) => void }): Promise<ReprobeOutcome> => {
   if (notificationSwitchCount > 0) return 'unchanged';
   const fast = options?.fast !== false;
   const warm = options?.warm === true;
@@ -1145,7 +1145,7 @@ export const reprobeActiveConnection = async (options?: { fast?: boolean; warm?:
   const superseded = () => instanceChanged() || selectionGeneration !== connectionSelectionGeneration;
   if (active.proxy) {
     const result = await proxyLogin.run({ id: active.id, proxy: active.proxy, expectedServerId: pushServerIdOf(active) ?? undefined }, { current: () => !superseded() });
-    return superseded() ? 'unchanged' : proxyResumeOutcome(result, warm);
+    return superseded() ? 'unchanged' : proxyResumeOutcome(result, warm, options?.onProxyBlocked);
   }
   const runtimeKey = secureTokenKeyOf(active);
   const token = isCapacitorApp() && active.hasToken ? await readSecureToken(runtimeKey) : active.clientToken;
@@ -1205,12 +1205,12 @@ export const reprobeActiveConnection = async (options?: { fast?: boolean; warm?:
   return [better.status, fallback.status, live].includes('relay-limit') ? 'relay-limit' : 'unreachable';
 };
 
-export const resumeMobileConnection = async (warm: boolean, stillCurrent: () => boolean): Promise<ReprobeOutcome | 'retained' | 'superseded'> => {
+export const resumeMobileConnection = async (warm: boolean, stillCurrent: () => boolean, onProxyBlocked?: (reason: ProxyResult['kind']) => void): Promise<ReprobeOutcome | 'retained' | 'superseded'> => {
   let outcome: ReprobeOutcome = 'unreachable';
   for (const delay of [0, 4000, 10000]) {
     if (delay) await new Promise<void>((resolve) => window.setTimeout(resolve, delay));
     if (!stillCurrent()) return 'superseded';
-    outcome = await reprobeActiveConnection({ fast: delay !== 10000, warm });
+    outcome = await reprobeActiveConnection({ fast: delay !== 10000, warm, onProxyBlocked });
     if (!stillCurrent()) return 'superseded';
     if (outcome !== 'unreachable') return outcome;
   }
