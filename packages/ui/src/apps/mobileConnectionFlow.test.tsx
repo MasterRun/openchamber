@@ -1,5 +1,6 @@
 import React, { act } from 'react';
 import { expect, spyOn, test } from 'bun:test';
+import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { Window } from 'happy-dom';
 
@@ -308,6 +309,73 @@ test('an account machine is never sent a grant over its LAN address, only over t
     expect(redeems).toHaveLength(0);
     expect(lanRequests.filter((url) => url.startsWith(lan.url))).toEqual([]);
   } finally {
+    await act(async () => root.unmount());
+    switchRuntimeEndpoint({ apiBaseUrl: '', clientToken: null });
+    fetchSpy.mockRestore();
+    await restoreDom();
+  }
+});
+
+test('unmounting a connection view invalidates managed work without pausing automatic sign-in', async () => {
+  const harness = await mountConnectionHarness(() => Response.error());
+  const originalInvalidate = proxyLogin.invalidate;
+  const invalidate = spyOn(proxyLogin, 'invalidate').mockImplementation((id, pause) => originalInvalidate(id, pause));
+  const run = spyOn(proxyLogin, 'run').mockImplementation(() => new Promise(() => {}));
+  try {
+    await act(async () => {
+      void harness.connection().connect({ url: 'app.example:9443', proxyLoginUrl: 'login.example:8443' });
+      for (let attempt = 0; attempt < 10 && run.mock.calls.length === 0; attempt += 1) {
+        await Promise.resolve();
+      }
+    });
+    expect(run.mock.calls.length).toBe(1);
+    const id = readConnections()[0].id;
+    await harness.unmount();
+    expect(invalidate.mock.calls.some(([target, pause]) => target === id && pause === false)).toBe(true);
+    expect(invalidate.mock.calls.some(([, pause]) => pause === true)).toBe(false);
+  } finally {
+    run.mockRestore();
+    invalidate.mockRestore();
+  }
+});
+
+test('a successful managed connection does not pause automatic sign-in when the view unmounts', async () => {
+  const restoreDom = installDom();
+  window.localStorage.clear();
+  const fetchSpy = spyOn(globalThis, 'fetch').mockImplementation(async () => Response.error());
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  let controller: ReturnType<typeof useMobileConnection> | undefined;
+  const Child = ({ onConnected }: { onConnected: () => void }) => {
+    controller = useMobileConnection(onConnected);
+    return null;
+  };
+  const Parent = () => {
+    const [visible, setVisible] = React.useState(true);
+    const onConnected = React.useCallback(() => {
+      flushSync(() => setVisible(false));
+    }, []);
+    return visible ? <Child onConnected={onConnected} /> : null;
+  };
+  const originalInvalidate = proxyLogin.invalidate;
+  const invalidate = spyOn(proxyLogin, 'invalidate').mockImplementation((id, pause) => originalInvalidate(id, pause));
+  const run = spyOn(proxyLogin, 'run').mockResolvedValue({ kind: 'connected', serverId: 'managed' });
+  try {
+    await act(async () => root.render(<I18nProvider><Parent /></I18nProvider>));
+    await act(async () => {
+      await controller?.connect({ url: 'app.example:9443', proxyLoginUrl: 'login.example:8443' });
+    });
+    const saved = readConnections()[0];
+    expect(saved.proxy).toEqual({
+      kind: 'tinyauth',
+      baseUrl: 'https://app.example:9443',
+      loginUrl: 'https://login.example:8443/login',
+    });
+    expect(invalidate.mock.calls.some(([id, pause]) => id === saved.id && pause === true)).toBe(false);
+  } finally {
+    run.mockRestore();
+    invalidate.mockRestore();
     await act(async () => root.unmount());
     switchRuntimeEndpoint({ apiBaseUrl: '', clientToken: null });
     fetchSpy.mockRestore();

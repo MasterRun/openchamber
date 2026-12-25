@@ -20,20 +20,32 @@ export type ProxyLoginPlugin = {
 };
 
 // Neither the QR parser nor normal direct URL inference can opt into this policy.
-export const proxyPolicy = (base: string, login: string): ProxyPolicy | null => {
+const normalizeProxyUrl = (raw: string, loginPage: boolean): URL | null => {
+  const value = raw.trim();
+  if (!value || value.startsWith('/') || /[\s\\?#@]|%(?:2f|5c|2e)|\/\.{1,2}(?:\/|$)/i.test(value)) return null;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value) && !/^https:\/\//i.test(value)) return null;
+  if (/^(?:https?|wss?|ftp|file|javascript|data):/i.test(value) && !/^https:\/\//i.test(value)) return null;
   try {
-    const urls = [base.trim(), login.trim()];
-    if (urls.some((value) => !/^https:\/\/[^/]/i.test(value) || /[\s\\?#@]|%(?:2f|5c|2e)|\/\.{1,2}(?:\/|$)/i.test(value))) return null;
-    const [business, page] = urls.map((value) => new URL(value));
-    if (page.pathname === '/' || business.href === page.href || /^\/(totp|continue)\/?$/.test(page.pathname)) return null;
-    if ([page, business].some((url) => /%|\/\//.test(url.pathname))) return null;
-    if (page.origin === business.origin && /^\/(totp|continue)\/?$/.test(business.pathname)) return null;
-    const baseUrl = business.href.replace(/\/+$/, '');
-    if ([baseUrl, `${baseUrl}/health`, `${baseUrl}/auth/session`].includes(page.href.replace(/\/+$/, ''))) return null;
-    return { kind: 'tinyauth', baseUrl, loginUrl: page.href };
+    const url = new URL(/^https:\/\//i.test(value) ? value : `https://${value}`);
+    if (url.protocol !== 'https:' || !url.hostname || url.username || url.password || url.search || url.hash
+      || url.hostname.endsWith('.') || url.hostname.includes('..')) return null;
+    if (/%|\/\//.test(url.pathname) || url.pathname.split('/').some((part) => part === '.' || part === '..')) return null;
+    if (loginPage && url.pathname === '/') url.pathname = '/login';
+    return url;
   } catch {
     return null;
   }
+};
+
+export const proxyPolicy = (base: string, login: string): ProxyPolicy | null => {
+  const business = normalizeProxyUrl(base, false);
+  const page = normalizeProxyUrl(login, true);
+  if (!business || !page) return null;
+  if (business.href === page.href || /^\/(totp|continue)\/?$/.test(page.pathname)) return null;
+  if (page.origin === business.origin && /^\/(totp|continue)\/?$/.test(business.pathname)) return null;
+  const baseUrl = business.href.replace(/\/+$/, '');
+  if ([baseUrl, `${baseUrl}/health`, `${baseUrl}/auth/session`].includes(page.href.replace(/\/+$/, ''))) return null;
+  return { kind: 'tinyauth', baseUrl, loginUrl: page.href };
 };
 
 export const parseProxyPolicy = (value: unknown, address: string): ProxyPolicy | null => {

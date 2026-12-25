@@ -1324,11 +1324,11 @@ export const useMobileConnection = (onConnected: () => void): UseMobileConnectio
   const busyRef = React.useRef<'connect' | 'password' | 'pairing' | null>(null);
   const passwordOperationRef = React.useRef(createMobilePasswordOperationTracker());
   const proxyOperation = React.useRef<string | null>(null);
-  const cancelProxy = React.useCallback(() => {
-    if (proxyOperation.current) proxyLogin.invalidate(proxyOperation.current, true);
+  const cancelProxy = React.useCallback((pause = true) => {
+    if (proxyOperation.current) proxyLogin.invalidate(proxyOperation.current, pause);
     proxyOperation.current = null;
   }, []);
-  React.useEffect(() => cancelProxy, [cancelProxy]);
+  React.useEffect(() => () => cancelProxy(false), [cancelProxy]);
 
   const applyConnections = React.useCallback((next: MobileSavedConnection[]) => {
     connectionsRef.current = next;

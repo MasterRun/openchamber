@@ -545,8 +545,8 @@ export const MobileConnectionsView: React.FC<Props> = (props) => {
                 value={url}
                 disabled={useProxy && (isSaving || isBusy)}
                 onChange={(event) => handleUrlChange(event.target.value)}
-                placeholder={t('mobile.connect.url.placeholder')}
-                type="url"
+                placeholder={useProxy ? 'app.example.com:8443' : t('mobile.connect.url.placeholder')}
+                type={useProxy ? 'text' : 'url'}
                 inputMode="url"
                 autoCapitalize="none"
                 className={mobileConnectionInputClass}
@@ -576,8 +576,8 @@ export const MobileConnectionsView: React.FC<Props> = (props) => {
             <label className="flex flex-col gap-1.5">
               <span className="px-1 typography-meta text-muted-foreground">{text.login}</span>
               <input {...mobileInputKeyboardProps} value={loginUrl} onChange={(event) => setLoginUrl(event.target.value)}
-                type="url" inputMode="url" autoCapitalize="none" required disabled={isSaving || isBusy}
-                placeholder="https://auth.example.com/login" className={mobileConnectionInputClass} />
+                type="text" inputMode="url" autoCapitalize="none" required disabled={isSaving || isBusy}
+                placeholder="login.example.com:8443" className={mobileConnectionInputClass} />
             </label>
           ) : editingRelayOnly ? null : (
             <label className="flex flex-col gap-1.5">

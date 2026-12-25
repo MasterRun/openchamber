@@ -39,8 +39,8 @@ export const proxyResumeOutcome = (result: ProxyResult, warm: boolean, onProxyBl
 export const proxyText = (locale: string) => {
   const zh = locale?.startsWith('zh');
   return {
-    login: zh ? '可信登录地址（HTTPS，含路径）' : 'Trusted login URL (HTTPS with path)',
-    invalid: zh ? '请填写 HTTPS 业务地址及独立的登录路径，不含查询参数或片段。' : 'Use an HTTPS server URL and a distinct HTTPS login path without a query or fragment.',
+    login: zh ? '登录地址（填 IP:端口 或 域名:端口）' : 'Login address (IP:port or host:port)',
+    invalid: zh ? '请填写业务地址和登录地址，支持 IP:端口 或 域名:端口；HTTPS 与 /login 会自动补全。' : 'Enter the server and login addresses as IP:port or host:port; HTTPS and /login are added automatically.',
     manual: zh ? '打开 Tinyauth 登录页' : 'Open Tinyauth sign-in',
     logout: zh ? '退出 Tinyauth' : 'Sign out of Tinyauth',
     inactive: zh ? '请先断开当前实例，再修改代理设置。' : 'Disconnect this instance before changing its proxy settings.',

@@ -44,12 +44,36 @@ test('policy persistence strips unknown fields and rejects inferred or ambiguous
   expect(parseProxyPolicy(instance.proxy, 'https://other.example')).toBeNull();
   const { calls, plugin } = fixture();
   const transport = createProxyTransport(plugin);
-  for (const url of ['host/login', 'http://id.example/login', 'https://id.example', `${loginUrl}?next=x`,
-    `${loginUrl}#a`, 'https://name@id.example/login', 'https://id.example/../login', health, session]) {
+  for (const url of ['http://id.example/login', 'ftp://id.example/login', '//id.example/login', `${loginUrl}?next=x`,
+    `${loginUrl}#a`, 'https://name@id.example/login', 'https://id.example/../login', 'id.example:8443/totp',
+    'id.example:8443/continue', health, session]) {
     expect(proxyPolicy(baseUrl, url)).toBeNull();
     await transport.run({ id: 'one', proxy: { ...instance.proxy, loginUrl: url } }, { manual: true, openLogin: true });
   }
   expect(calls).toEqual([]);
+});
+
+test('proxy policy accepts bare IP or host addresses and fills HTTPS plus /login', () => {
+  expect(proxyPolicy('app.example:9443/oc/', 'login.example:8443')).toEqual({
+    kind: 'tinyauth',
+    baseUrl: 'https://app.example:9443/oc',
+    loginUrl: 'https://login.example:8443/login',
+  });
+  expect(proxyPolicy('192.168.1.20:8443', '192.168.1.21:8443')).toEqual({
+    kind: 'tinyauth',
+    baseUrl: 'https://192.168.1.20:8443',
+    loginUrl: 'https://192.168.1.21:8443/login',
+  });
+  expect(proxyPolicy('https://app.example', 'https://login.example/')).toEqual({
+    kind: 'tinyauth',
+    baseUrl: 'https://app.example',
+    loginUrl: 'https://login.example/login',
+  });
+  expect(proxyPolicy('app.example:9443', 'login.example:8443/custom')).toEqual({
+    kind: 'tinyauth',
+    baseUrl: 'https://app.example:9443',
+    loginUrl: 'https://login.example:8443/custom',
+  });
 });
 
 test('concurrent resume shares one login and rechecks identity and session; no unmanaged runtime activation', async () => {
@@ -125,4 +149,23 @@ test('logout cancels native work, pauses only its own instance and drops late ca
   expect((await transport.run(instance)).kind).toBe('paused');
   expect((await transport.run({ ...instance, id: 'two' })).kind).toBe('runtime-unavailable');
   expect(calls).toEqual(['cancel:one', 'clear:one', 'health', 'session']);
+});
+
+test('non-pausing invalidation releases active work without pausing later attempts', async () => {
+  const { plugin } = fixture(live, { ...ready, runtimeReady: true, lease: 'visit' });
+  const request = plugin.request;
+  let first = true;
+  plugin.request = (input) => {
+    if (first) {
+      first = false;
+      return new Promise(() => {});
+    }
+    return request(input);
+  };
+  const flow = createProxyTransport(plugin, () => true);
+  const pending = flow.run(instance);
+  await Promise.resolve();
+  flow.invalidate('one');
+  expect((await pending).kind).toBe('stale');
+  expect((await flow.run(instance)).kind).toBe('connected');
 });
