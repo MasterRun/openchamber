@@ -14,8 +14,8 @@ permissions:
 
 jobs:
   core:
-    # macos-latest provides Xcode 26.6, which satisfies Capacitor 8's Xcode 26+ requirement.
-    runs-on: macos-latest
+    # Use the x64 image to avoid arm64 capacity constraints; it still provides Xcode 26.6.
+    runs-on: macos-26-intel
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
