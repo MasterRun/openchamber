@@ -1,12 +1,13 @@
 import { z } from 'zod';
 import type { ManagedPlugin } from '../lib/managed-runtime';
+import { generateUuid } from '../lib/uuid';
 import type { ProxyLoginPlugin } from './mobileProxyTransport';
 
 type Channel = {
   postMessage(message: string): void;
   addEventListener(name: 'message', listener: (event: MessageEvent<unknown>) => void): void;
 };
-const reply = z.object({ key: z.string(), result: z.unknown().optional() });
+const reply = z.object({ key: z.string(), result: z.unknown().optional(), error: z.string().optional() });
 const probe = z.object({
   url: z.string(), status: z.number().int(), contentType: z.string().optional(), json: z.unknown().optional(),
   location: z.string().optional(), runtimeReady: z.boolean().optional(), lease: z.string().optional(),
@@ -41,11 +42,12 @@ export const androidProxyPlugin = (channel: Channel): ProxyLoginPlugin & Managed
     pending.delete(key);
   });
   const invoke = <T>(op: Operation, input: Target, schema: z.ZodType<T>): Promise<T> => new Promise((resolve, reject) => {
-    const key = crypto.randomUUID();
-    pending.set(key, ({ result }) => {
+    const key = generateUuid();
+    pending.set(key, ({ result, error }) => {
+      if (error) { reject(new Error(error)); return; }
       const parsed = schema.safeParse(result);
       if (parsed.success) resolve(parsed.data);
-      else reject(new Error('Native operation failed'));
+      else reject(new Error('invalid-native-result'));
     });
     try { channel.postMessage(JSON.stringify({ ...input, op, key })); }
     catch (error) { pending.delete(key); reject(error); }

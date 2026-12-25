@@ -82,7 +82,7 @@ test('concurrent resume shares one login and rechecks identity and session; no u
     const transport = createProxyTransport(plugin);
     const pending = transport.run(instance);
     expect(transport.run(instance)).toBe(pending);
-    expect(await pending).toEqual({ kind: 'runtime-unavailable', serverId: 'a' });
+    expect(await pending).toEqual({ kind: 'runtime-unavailable', serverId: 'a', detail: 'http-200' });
     expect(calls).toEqual(['health', 'open', 'health', 'session']);
   }
 });

@@ -20,4 +20,11 @@
     <string name="voice_conversation">語音對話</string>
     <string name="voice_end">結束對話</string>
     <string name="dictation_recording">正在錄製語音輸入</string>
+    <string name="proxy_login_title">安全登入</string>
+    <string name="proxy_login_close">關閉</string>
+    <string name="proxy_login_retry">重試</string>
+    <string name="proxy_login_error_title">無法開啟登入頁面</string>
+    <string name="proxy_login_error_failed">登入頁面沒有回應，請檢查網路或代理後重試。</string>
+    <string name="proxy_login_error_blocked">登入頁面嘗試跳轉到不受信任的位址，已封鎖。</string>
+    <string name="proxy_login_error_ssl">無法驗證登入頁面的憑證。</string>
 </resources>

@@ -1,14 +1,17 @@
 import { z } from 'zod';
+import { generateUuid } from './uuid';
 
 const version = z.object({
   status: z.literal('ok'), openchamberVersion: z.string().trim().min(1), serverId: z.string().optional(),
 });
 const clientSession = z.object({
   authenticated: z.literal(true),
-  scope: z.literal('client'),
+  scope: z.literal('client').optional(),
   locked: z.boolean().optional(),
   clientAuthRequired: z.boolean().optional(),
-}).refine((session) => session.locked !== true && session.clientAuthRequired !== true);
+  disabled: z.boolean().optional(),
+}).refine((session) => session.locked !== true && session.clientAuthRequired !== true
+  && (session.scope === 'client' || (session.scope === undefined && session.disabled === true)));
 
 type Binding = { instanceId: string; lease: string };
 type Stream = Binding & { id: string };
@@ -42,7 +45,7 @@ export const createManagedRuntime = (plugin: ManagedPlugin, binding: Binding, ba
     if (!matches(url) || (!metadata && !url.startsWith(`${baseUrl}/api/`)) || request.headers.has('authorization') || request.headers.has('cookie')) {
       throw new TypeError('Unsupported managed request');
     }
-    const input = { ...binding, id: crypto.randomUUID() };
+    const input = { ...binding, id: generateUuid() };
     const check = () => {
       if (closed || signal.aborted) throw new DOMException('Request cancelled', 'AbortError');
     };
@@ -69,7 +72,10 @@ export const createManagedRuntime = (plugin: ManagedPlugin, binding: Binding, ba
       }
       if ('json' in result) {
         stop();
-        return Response.json(result.json, { status: result.status });
+        return new Response(JSON.stringify(result.json), {
+          status: result.status,
+          headers: { 'Content-Type': 'application/json' },
+        });
       }
       if (result.empty || method === 'HEAD' || [204, 205, 304].includes(result.status)) {
         stop();
@@ -102,10 +108,13 @@ export const createManagedRuntime = (plugin: ManagedPlugin, binding: Binding, ba
     }
   };
   const verify = async (expectedServerId: string | undefined, signal: AbortSignal): Promise<boolean> => {
-    const deadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+    const deadline = new AbortController();
+    const timer = setTimeout(() => deadline.abort(), 15_000);
+    const abort = () => deadline.abort();
+    signal.addEventListener('abort', abort, { once: true });
     try {
       const sessionResponse = await send(new Request(baseUrl + '/auth/session', {
-        headers: { Accept: 'application/json', 'Cache-Control': 'no-store' }, signal: deadline,
+        headers: { Accept: 'application/json', 'Cache-Control': 'no-store' }, signal: deadline.signal,
       }));
       const sessionMime = sessionResponse.headers.get('Content-Type')?.split(';')[0]?.trim().toLowerCase();
       if (sessionResponse.status !== 200 || sessionMime !== 'application/json') {
@@ -113,9 +122,9 @@ export const createManagedRuntime = (plugin: ManagedPlugin, binding: Binding, ba
         return false;
       }
       const session = clientSession.safeParse(await sessionResponse.json());
-      if (!session.success || deadline.aborted || closed) return false;
+      if (!session.success || deadline.signal.aborted || closed) return false;
       const response = await send(new Request(baseUrl + '/api/version', {
-        headers: { Accept: 'application/json', 'Cache-Control': 'no-store' }, signal: deadline,
+        headers: { Accept: 'application/json', 'Cache-Control': 'no-store' }, signal: deadline.signal,
       }));
       const mime = response.headers.get('Content-Type')?.split(';')[0]?.trim().toLowerCase();
       if (response.status !== 200 || mime !== 'application/json') {
@@ -123,10 +132,13 @@ export const createManagedRuntime = (plugin: ManagedPlugin, binding: Binding, ba
         return false;
       }
       const parsed = version.safeParse(await response.json());
-      return !deadline.aborted && !closed && parsed.success
+      return !deadline.signal.aborted && !closed && parsed.success
         && (expectedServerId === undefined || parsed.data.serverId === expectedServerId);
     } catch {
       return false;
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', abort);
     }
   };
   return { binding, baseUrl, matches, send, verify, close, signal: lifetime.signal };

@@ -139,6 +139,13 @@ test('API verification rejects non-client sessions, a login document, a changed 
   requests = [];
   plugin.send = async (input) => {
     requests.push(input.url);
+    return { status: 200, json: input.url.endsWith('/auth/session') ? { authenticated: true, disabled: true } : version };
+  };
+  expect(await managed.verify('one', signal)).toBe(true);
+  expect(requests).toEqual([baseUrl + '/auth/session', baseUrl + '/api/version']);
+  requests = [];
+  plugin.send = async (input) => {
+    requests.push(input.url);
     return { status: 200, json: input.url.endsWith('/auth/session') ? client : version };
   };
   expect(await managed.verify('two', signal)).toBe(false);

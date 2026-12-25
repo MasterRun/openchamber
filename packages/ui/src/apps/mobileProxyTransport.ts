@@ -58,25 +58,45 @@ export type ProxyResult = {
   kind: 'stale' | 'paused' | 'manual' | 'blocked' | 'failed' | 'unavailable' | 'identity-mismatch' | 'rate-limited' | 'wrong-password'
     | 'session-locked' | 'client-required' | 'tunnel-locked' | 'runtime-unavailable' | 'connected' | 'write-unknown';
   serverId?: string;
+  detail?: string;
 };
 type Options = { manual?: boolean; openLogin?: boolean; body?: PasswordBody; current?: () => boolean };
+
+const runtimeTag = () => {
+  try {
+    const agent = globalThis.navigator?.userAgent ?? '';
+    const match = /Chrome\/(\d+)/.exec(agent);
+    const channel = /Android/i.test(agent) ? (globalThis.window?.ocProxyLogin ? 'wm' : 'cap') : '';
+    return [match ? `wv${match[1]}` : '', channel].filter(Boolean).join('/');
+  } catch {
+    return '';
+  }
+};
+const detailOf = (...parts: (string | undefined)[]) => {
+  const text = parts.filter((part): part is string => Boolean(part)).join(' ');
+  return text || undefined;
+};
 
 // A bridge timeout is not evidence that the server did not process a write.
 const requestOnce = async (plugin: ProxyLoginPlugin, input: Parameters<ProxyLoginPlugin['request']>[0], signal: AbortSignal) => {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let abort: (() => void) | undefined;
+  let timedOut = false;
   const deadline = new Promise<null>((resolve) => {
     abort = () => resolve(null);
     signal.addEventListener('abort', abort, { once: true });
     timer = setTimeout(() => {
+      timedOut = true;
       resolve(null);
       void plugin.cancel({ instanceId: input.instanceId }).catch(() => undefined);
     }, 15_000);
   });
   try {
-    return await Promise.race([plugin.request(input), deadline]);
-  } catch {
-    return null;
+    const response = await Promise.race([plugin.request(input), deadline]);
+    if (!response) return { response: null, detail: detailOf(timedOut ? 'timeout-15s' : 'cancelled', runtimeTag()) };
+    return { response };
+  } catch (error) {
+    return { response: null, detail: detailOf(error instanceof Error ? error.message : String(error), runtimeTag()) };
   } finally {
     clearTimeout(timer);
     if (abort) signal.removeEventListener('abort', abort);
@@ -123,7 +143,15 @@ export const createProxyTransport = (plugin: ProxyLoginPlugin, activate?: Activa
     const controller = new AbortController();
     const { baseUrl, loginUrl } = policy;
     const input = { instanceId: id, baseUrl, loginUrl };
-    const login = () => generation.authenticate(() => plugin.open({ instanceId: id, loginUrl, returnUrl: baseUrl }));
+    let openError: string | undefined;
+    const login = () => generation.authenticate(async () => {
+      try {
+        return await plugin.open({ instanceId: id, loginUrl, returnUrl: baseUrl });
+      } catch (error) {
+        openError = error instanceof Error ? error.message : String(error);
+        throw error;
+      }
+    });
     const execute = async (): Promise<ProxyResult> => {
       let serverId = instance.expectedServerId;
       let open = options.openLogin;
@@ -132,16 +160,16 @@ export const createProxyTransport = (plugin: ProxyLoginPlugin, activate?: Activa
       while (current()) {
         if (open) {
           const result = await login();
-          if (result !== 'recheck-health') return { kind: result };
+          if (result !== 'recheck-health') return { kind: result, detail: result === 'manual' ? detailOf(openError, runtimeTag()) : undefined };
           phase = 'health';
           open = false;
           continue;
         }
         const writing: boolean = phase === 'password';
         if (writing) wrote = true;
-        const response = await requestOnce(plugin, { ...input, phase, expectedServerId: serverId, ...(writing ? { body: options.body } : {}) }, controller.signal);
+        const { response, detail } = await requestOnce(plugin, { ...input, phase, expectedServerId: serverId, ...(writing ? { body: options.body } : {}) }, controller.signal);
         if (!current()) break;
-        if (!response) return { kind: writing ? 'write-unknown' : 'unavailable' };
+        if (!response) return { kind: writing ? 'write-unknown' : 'unavailable', detail };
         const decision = classifyProxyResponse({ baseUrl, loginUrl, expectedServerId: serverId }, phase, response);
         switch (decision.kind) {
           case 'proxy-login':
@@ -163,10 +191,10 @@ export const createProxyTransport = (plugin: ProxyLoginPlugin, activate?: Activa
             const available = response.runtimeReady === true && response.lease && activate
               && await activate({ ...instance, expectedServerId: serverId }, response.lease, controller.signal, current);
             if (controller.signal.aborted) return { kind: 'stale' };
-            return { kind: available ? 'connected' : 'runtime-unavailable', serverId };
+            return { kind: available ? 'connected' : 'runtime-unavailable', serverId, detail: available ? undefined : detailOf(`http-${response.status}`, runtimeTag()) };
           }
           default:
-            return { kind: decision.kind };
+            return { kind: decision.kind, detail: detailOf(`http-${response.status}`, runtimeTag()) };
         }
       }
       return { kind: 'stale' };

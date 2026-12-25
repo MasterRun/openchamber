@@ -11,8 +11,8 @@ import { createProxyTransport, type ProxyLoginPlugin, type ProxyResult } from '.
 const channel = Capacitor.getPlatform() === 'android' ? androidProxyChannel() : undefined;
 const plugin = channel ? androidProxyPlugin(channel) : registerPlugin<ProxyLoginPlugin & ManagedPlugin>('ProxyLogin');
 export const proxyLogin = createProxyTransport(plugin, async ({ id, proxy, expectedServerId }, lease, signal, isCurrent) => {
-  const ios = Capacitor.getPlatform() === 'ios' && Capacitor.isPluginAvailable('ProxyLogin');
-  if (!lease || (!channel && !ios)) return false;
+  const native = Capacitor.isPluginAvailable('ProxyLogin');
+  if (!lease || (!channel && !native)) return false;
   const current = managedRuntime();
   if (current?.binding.instanceId === id && current.binding.lease === lease && !current.signal.aborted) return true;
   const managed = createManagedRuntime(plugin, { instanceId: id, lease }, proxy.baseUrl, () => {
@@ -27,14 +27,16 @@ export const proxyLogin = createProxyTransport(plugin, async ({ id, proxy, expec
   return managedRuntime() === managed;
 });
 
-export const proxyResumeOutcome = (result: ProxyResult, warm: boolean, onProxyBlocked?: (reason: ProxyResult['kind']) => void) => {
+export const proxyResumeOutcome = (result: ProxyResult, warm: boolean, onProxyBlocked?: (reason: ProxyResult['kind'], detail?: ProxyResult['detail']) => void) => {
   if (result.kind === 'connected' || result.kind === 'stale') return 'unchanged';
   if (result.kind === 'unavailable' && warm && managedRuntime()?.signal.aborted === false) return 'unchanged';
   if (result.kind === 'session-locked' || result.kind === 'client-required') return 'needs-login';
   if (result.kind === 'identity-mismatch') return 'identity-mismatch';
-  onProxyBlocked?.(result.kind);
+  onProxyBlocked?.(result.kind, result.detail);
   return 'proxy-blocked';
 };
+
+export const proxyDetail = (detail?: string) => (detail ? ` [${detail}]` : '');
 
 export const proxyText = (locale: string) => {
   const zh = locale?.startsWith('zh');

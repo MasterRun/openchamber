@@ -246,11 +246,73 @@ private struct LoginPage: Equatable {
     // Tinyauth may carry the configured return endpoint in redirect_uri.
     // Do not accept unrelated parameters or redirect chains.
     func hasSafeQuery(for target: Self) -> Bool {
-        guard url.query != nil else { return false }
-        guard let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
-              items.count == 1, items[0].name == "redirect_uri",
-              let destination = LoginPage(items[0].value) else { return false }
-        return destination == target && destination.url.query == nil
+        guard url.query != nil, let items = decodedQuery() else { return false }
+        var redirect = false
+        var loginFor = false
+        for (name, value) in items {
+            if name == "redirect_uri" {
+                guard !redirect, let destination = LoginPage(value), destination == target,
+                      destination.url.query == nil else { return false }
+                redirect = true
+            } else if name == "login_for" {
+                guard !loginFor, value == "app" else { return false }
+                loginFor = true
+            } else {
+                return false
+            }
+        }
+        return redirect
+    }
+
+    // Forward-auth proxies answer browser-like probes with a redirect and API
+    // clients with 401/403 JSON plus x-tinyauth-location. Both are challenges
+    // to the configured login page; never trust a server-supplied destination.
+    func isLoginRedirect(from requested: URL, target: Self, status: Int, location: String?) -> Bool {
+        let redirect = [301, 302, 303, 307, 308].contains(status)
+        guard redirect || status == 401 || status == 403 else { return false }
+        guard let location, !location.isEmpty, location.utf8.count <= 32768,
+              location == location.trimmingCharacters(in: .whitespacesAndNewlines),
+              !location.contains("\\"),
+              location.unicodeScalars.allSatisfy({ $0.value > 32 && $0.value != 127 }),
+              let resolvedURL = URL(string: location, relativeTo: requested)?.absoluteURL,
+              let resolved = LoginPage(resolvedURL.absoluteString),
+              resolved.origin == origin, resolved.path == path else { return false }
+        guard resolved.url.query != nil else { return true }
+        guard let items = resolved.decodedQuery() else { return false }
+        var hasRedirect = false
+        var hasLoginFor = false
+        for (name, value) in items {
+            if name == "redirect_uri" {
+                guard !hasRedirect, let destination = LoginPage(value),
+                      destination.url == target.url || destination.url == requested else { return false }
+                hasRedirect = true
+            } else if name == "login_for" {
+                guard !hasLoginFor, value == "app" else { return false }
+                hasLoginFor = true
+            } else {
+                return false
+            }
+        }
+        return hasRedirect
+    }
+
+    private func decodedQuery() -> [(String, String)]? {
+        guard let raw = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedQuery,
+              !raw.isEmpty else { return nil }
+        var items: [(String, String)] = []
+        for field in raw.split(separator: "&", omittingEmptySubsequences: false) {
+            let parts = field.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard let name = String(parts[0]).removingPercentEncoding, !name.isEmpty else { return nil }
+            let value: String?
+            if parts.count == 2 {
+                value = String(parts[1]).removingPercentEncoding
+            } else {
+                value = ""
+            }
+            guard let value else { return nil }
+            items.append((name, value))
+        }
+        return items
     }
 }
 
@@ -547,16 +609,20 @@ private final class LoginRequest: NSObject, @preconcurrency URLSessionDataDelega
             return finish(nil)
         }
         var result: [String: Any] = ["url": endpoint.absoluteString, "status": http.statusCode]
-        if (300...399).contains(http.statusCode), http.statusCode != 304 {
+        let challengeLocation = http.value(forHTTPHeaderField: "Location")
+            ?? http.value(forHTTPHeaderField: "x-tinyauth-location")
+        if login.isLoginRedirect(from: endpoint, target: base, status: http.statusCode, location: challengeLocation) {
             completionHandler(.cancel)
-            guard [301,302,303,307,308].contains(http.statusCode), let location = http.value(forHTTPHeaderField: "Location"),
-                  LoginPage(URL(string: location, relativeTo: endpoint)?.absoluteURL.absoluteString) == login else { return finish(nil) }
             if streamId != nil {
                 finish(["expired": true])
                 return Self.retire(key)
             }
             result["location"] = login.publicURL
             return finish(result)
+        }
+        if (300...399).contains(http.statusCode), http.statusCode != 304 {
+            completionHandler(.cancel)
+            return finish(nil)
         }
         if phase == "runtime" {
             var headers: [String: String] = [:]

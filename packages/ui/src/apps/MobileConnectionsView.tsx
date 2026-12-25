@@ -30,7 +30,7 @@ import {
   type MobileSavedConnection,
 } from './mobileConnections';
 import { forgetPushTokenForConnection } from './mobilePushTokens';
-import { proxyLogin, proxyText } from './mobileProxyLogin';
+import { proxyDetail, proxyLogin, proxyText } from './mobileProxyLogin';
 import type { ProxyResult } from './mobileProxyTransport';
 import { isQrScanSupported, parseConnectionPayload, scanConnectionQr } from './mobileQrScan';
 import { MobileQrConnectionLoading, MobileQrScannerOverlay } from './MobileQrScannerOverlay';
@@ -39,6 +39,7 @@ import { buildMobileHeaderValues, createMobileHeaderDrafts, type MobileHeaderDra
 export type MobileConnectionNotice = {
   kind: 'unreachable' | 'relay-limit' | 'auth-expired' | 'proxy-blocked';
   reason?: ProxyResult['kind'];
+  detail?: string;
   label: string;
 };
 
@@ -294,7 +295,7 @@ export const MobileConnectionsView: React.FC<Props> = (props) => {
     <div role="status" className="flex items-center gap-2.5 rounded-lg bg-[var(--status-warning-background)] px-3 py-2.5">
       <Icon name={props.notice.kind === 'auth-expired' ? 'lock' : 'cloud-off'} className="size-4 shrink-0 text-[var(--status-warning)]" />
       <p className="min-w-0 flex-1 typography-meta text-foreground">
-        {props.notice.kind === 'proxy-blocked' ? text.result(props.notice.reason ?? 'unavailable') : props.notice.kind === 'auth-expired'
+        {props.notice.kind === 'proxy-blocked' ? text.result(props.notice.reason ?? 'unavailable') + proxyDetail(props.notice.detail) : props.notice.kind === 'auth-expired'
           ? t('mobile.connect.notice.authExpired', { label: props.notice.label })
           : props.notice.kind === 'relay-limit'
             ? t('mobile.connect.notice.relayLimit', { label: props.notice.label })

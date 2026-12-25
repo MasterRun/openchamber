@@ -1,6 +1,7 @@
 import { registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 import { z } from 'zod';
 
+import { generateUuid } from '../uuid';
 import type { RelayTunnelWebSocket } from './tunnel-client';
 
 const socketEventSchema = z.discriminatedUnion('type', [
@@ -60,7 +61,7 @@ export const openNativeWebSocket = (
   if (new Set(protocols).size !== protocols.length || protocols.some((value) => !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(value))) {
     throw new SyntaxError('Invalid WebSocket protocols');
   }
-  const id = crypto.randomUUID();
+  const id = generateUuid();
   let state = 0;
   let listener: PluginListenerHandle | null = null;
   let opening = false;

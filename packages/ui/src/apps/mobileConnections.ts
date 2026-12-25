@@ -13,6 +13,7 @@ import { createRelayTunnelClient, isRelayLimitReached } from '@/lib/relay/tunnel
 import { runtimeFetch } from '@/lib/runtime-fetch';
 import { getRuntimeBearerTokenSync } from '@/lib/runtime-auth';
 import { captureRuntimeInstance, getRuntimeApiBaseUrl, getRuntimeKey, switchRuntimeEndpoint } from '@/lib/runtime-switch';
+import { generateUuid } from '@/lib/uuid';
 
 export { logMobileConnectEvent } from './mobileConnectionRequests';
 import { MOBILE_CONNECT_TIMEOUT_MS, RELAY_CONNECT_TIMEOUT_MS, logMobileConnectEvent as logConnect, normalizeConnectionUrl, raceWithTimeout, readHealthServerId, requestWithTimeout } from './mobileConnectionRequests';
@@ -24,7 +25,7 @@ import { readSessionStatus, untilAccessReady } from './mobileSessionAnswer';
 import { fetchThroughRelayOnce, fetchThroughRelayWithRetry } from './mobileRelayFetch';
 import { mobileHeadersForUrl, mobileRequestHeadersSchema, type MobileRequestHeaders } from './mobileRequestHeaders';
 import { isAutoConnectSuppressed, resumeAutoConnect, suppressAutoConnect } from './mobileAutoConnectGate';
-import { proxyLogin, proxyResumeOutcome, proxyText } from './mobileProxyLogin';
+import { proxyDetail, proxyLogin, proxyResumeOutcome, proxyText } from './mobileProxyLogin';
 import { parseProxyPolicy, proxyPolicy, type ProxyPolicy, type ProxyResult } from './mobileProxyTransport';
 
 const MOBILE_CONNECTIONS_STORAGE_KEY = 'openchamber.mobile.connections.v1';
@@ -40,11 +41,11 @@ const getMobileDeviceId = (): string => {
   try {
     const existing = window.localStorage.getItem(MOBILE_DEVICE_ID_STORAGE_KEY);
     if (existing && existing.trim()) return existing.trim();
-    const generated = crypto.randomUUID();
+    const generated = generateUuid();
     window.localStorage.setItem(MOBILE_DEVICE_ID_STORAGE_KEY, generated);
     return generated;
   } catch {
-    return crypto.randomUUID();
+    return generateUuid();
   }
 };
 
@@ -449,7 +450,7 @@ const upsertConnectionInList = (
     ?? connections.find((item) => isSameDevice(item, { ...draft, proxy: draft.proxy ?? undefined }));
   const native = isCapacitorApp();
   const next: MobileSavedConnection = {
-    id: draft.id || existing?.id || crypto.randomUUID(),
+    id: draft.id || existing?.id || generateUuid(),
     proxy: draft.proxy === undefined ? existing?.proxy : draft.proxy ?? undefined,
     label: draft.label,
     candidates: draft.candidates,
@@ -575,7 +576,7 @@ const persistMobileConnection = async (
 ): Promise<MobileSavedConnection[]> => {
   let newHeadersKey: string | undefined;
   if (isCapacitorApp() && connection.requestHeaders) {
-    const prefixedKey = `${MOBILE_SECURE_STORAGE_PREFIX}headers.${crypto.randomUUID()}`;
+    const prefixedKey = `${MOBILE_SECURE_STORAGE_PREFIX}headers.${generateUuid()}`;
     const ok = await withTimeout(nativeSecure.internalSetItem({ prefixedKey, data: JSON.stringify(connection.requestHeaders), sync: false, access: KEYCHAIN_ACCESS_WHEN_UNLOCKED }).then(() => true), false);
     if (!ok) throw new MobileHeaderStorageError();
     newHeadersKey = prefixedKey;
@@ -787,7 +788,7 @@ export const getAutoConnectTargetLabel = (): string | null => {
 };
 
 export type AutoConnectOutcome =
-  | { status: 'proxy-blocked'; label: string; reason: ProxyResult['kind'] }
+  | { status: 'proxy-blocked'; label: string; reason: ProxyResult['kind']; detail?: ProxyResult['detail'] }
   | { status: 'connected' }
   | { status: 'no-candidate' }
   | { status: 'unreachable'; label: string }
@@ -820,7 +821,7 @@ const connectSavedConnection = async (
       expectedServerId: pushServerIdOf(candidate) ?? options.expectedServerId }, { current });
     if (result.kind === 'connected') return { status: 'connected' };
     if (!current() || result.kind === 'stale') return { status: 'no-candidate' };
-    return { status: 'proxy-blocked', label: candidate.label, reason: result.kind };
+    return { status: 'proxy-blocked', label: candidate.label, reason: result.kind, detail: result.detail };
   }
   let token: string | undefined;
   if (isCapacitorApp()) {
@@ -1128,7 +1129,7 @@ export const isActiveRuntimeConnection = (connection: MobileSavedConnection): bo
 
 type ReprobeOutcome = 'switched' | 'unchanged' | 'unreachable' | 'relay-limit' | 'needs-login' | 'no-connection' | 'identity-mismatch' | 'proxy-blocked';
 
-export const reprobeActiveConnection = async (options?: { fast?: boolean; warm?: boolean; onProxyBlocked?: (reason: ProxyResult['kind']) => void }): Promise<ReprobeOutcome> => {
+export const reprobeActiveConnection = async (options?: { fast?: boolean; warm?: boolean; onProxyBlocked?: (reason: ProxyResult['kind'], detail?: ProxyResult['detail']) => void }): Promise<ReprobeOutcome> => {
   if (notificationSwitchCount > 0) return 'unchanged';
   const fast = options?.fast !== false;
   const warm = options?.warm === true;
@@ -1205,7 +1206,7 @@ export const reprobeActiveConnection = async (options?: { fast?: boolean; warm?:
   return [better.status, fallback.status, live].includes('relay-limit') ? 'relay-limit' : 'unreachable';
 };
 
-export const resumeMobileConnection = async (warm: boolean, stillCurrent: () => boolean, onProxyBlocked?: (reason: ProxyResult['kind']) => void): Promise<ReprobeOutcome | 'retained' | 'superseded'> => {
+export const resumeMobileConnection = async (warm: boolean, stillCurrent: () => boolean, onProxyBlocked?: (reason: ProxyResult['kind'], detail?: ProxyResult['detail']) => void): Promise<ReprobeOutcome | 'retained' | 'superseded'> => {
   let outcome: ReprobeOutcome = 'unreachable';
   for (const delay of [0, 4000, 10000]) {
     if (delay) await new Promise<void>((resolve) => window.setTimeout(resolve, delay));
@@ -1385,7 +1386,7 @@ export const useMobileConnection = (onConnected: () => void): UseMobileConnectio
           return;
         }
         const previous = saved ?? connections.find((c) => c.proxy?.baseUrl === proxy.baseUrl && c.proxy?.loginUrl === proxy.loginUrl);
-        const id = previous?.id ?? crypto.randomUUID();
+        const id = previous?.id ?? generateUuid();
         const current = () => selection === connectionSelectionGeneration && proxyOperation.current === id;
         proxyOperation.current = id;
         const draft = { id, label, proxy, candidates: [{ kind: 'direct' as const, url: proxy.baseUrl }] };
@@ -1399,7 +1400,7 @@ export const useMobileConnection = (onConnected: () => void): UseMobileConnectio
         if (result.kind === 'connected') onConnected();
         else if (result.kind === 'session-locked' || result.kind === 'client-required') {
           setPendingConnection({ ...draft, serverId: result.serverId ?? expectedServerId });
-        } else setError(proxyText(locale).result(result.kind));
+        } else setError(proxyText(locale).result(result.kind) + proxyDetail(result.detail));
         return;
       }
       const requestHeaders = await resolveConnectionHeaders(input, candidates, saved);
@@ -1547,7 +1548,7 @@ export const useMobileConnection = (onConnected: () => void): UseMobileConnectio
         if (!current() || result.kind === 'stale') return;
         if (!['wrong-password', 'rate-limited', 'session-locked', 'client-required'].includes(result.kind)) setPendingConnection(null);
         if (result.kind === 'connected') onConnected();
-        else setError(proxyText(locale).result(result.kind));
+        else setError(proxyText(locale).result(result.kind) + proxyDetail(result.detail));
         return;
       }
       const established = await establishLiveTransport(candidates, requestHeaders, pushServerIdOf(pendingConnection));

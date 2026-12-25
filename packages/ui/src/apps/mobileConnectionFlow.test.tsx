@@ -102,7 +102,7 @@ test('managed connection persists only policy and routes manual, password, cold 
 
 test('managed resume keeps the native failure reason for the connection notice', async () => {
   const { connection, requests, unmount } = await mountConnectionHarness(() => Response.error());
-  const run = spyOn(proxyLogin, 'run').mockResolvedValue({ kind: 'runtime-unavailable', serverId: 'managed' });
+  const run = spyOn(proxyLogin, 'run').mockResolvedValue({ kind: 'runtime-unavailable', serverId: 'managed', detail: 'http-200' });
   try {
     const url = 'https://app.example/oc';
     const loginUrl = 'https://id.example/login';
@@ -116,11 +116,21 @@ test('managed resume keeps the native failure reason for the connection notice',
     }, { instanceId: saved.id, lease: 'visit' }, url, () => {});
     switchRuntimeEndpoint({ apiBaseUrl: url, runtimeKey: `proxy:${saved.id}`, managed });
     let reprobeReason: string | undefined;
+    let reprobeDetail: string | undefined;
     let resumeReason: string | undefined;
-    expect(await reprobeActiveConnection({ onProxyBlocked: (reason) => { reprobeReason = reason; } })).toBe('proxy-blocked');
-    expect(await resumeMobileConnection(false, () => true, (reason) => { resumeReason = reason; })).toBe('proxy-blocked');
+    let resumeDetail: string | undefined;
+    expect(await reprobeActiveConnection({ onProxyBlocked: (reason, detail) => { reprobeReason = reason; reprobeDetail = detail; } })).toBe('proxy-blocked');
+    expect(await resumeMobileConnection(false, () => true, (reason, detail) => { resumeReason = reason; resumeDetail = detail; })).toBe('proxy-blocked');
     expect(reprobeReason).toBe('runtime-unavailable');
+    expect(reprobeDetail).toBe('http-200');
     expect(resumeReason).toBe('runtime-unavailable');
+    expect(resumeDetail).toBe('http-200');
+    const auto = await autoConnectLastInstance();
+    expect(auto.status).toBe('proxy-blocked');
+    if (auto.status === 'proxy-blocked') {
+      expect(auto.reason).toBe('runtime-unavailable');
+      expect(auto.detail).toBe('http-200');
+    }
     expect(proxyText('zh-CN').result('unavailable')).toBe('连接暂时不可用，请检查网络后重试。');
     expect(requests).toEqual([]);
   } finally {

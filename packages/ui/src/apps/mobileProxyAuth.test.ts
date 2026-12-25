@@ -26,7 +26,8 @@ describe('proxy boundary', () => {
     }
     expect(classifyProxyResponse(target, 'session', redirect).kind).toBe('manual');
     expect(classifyProxyResponse(target, 'health', { ...page, status: 500 }).kind).toBe('manual');
-    expect(classifyProxyResponse(target, 'health', { ...redirect, status: 401 }).kind).toBe('manual');
+    expect(classifyProxyResponse(target, 'health', { ...redirect, status: 401 }).kind).toBe('proxy-login');
+    expect(classifyProxyResponse(target, 'health', { ...redirect, status: 403 }).kind).toBe('proxy-login');
   });
 
   test('requires OpenChamber liveness and preserves an existing identity binding', () => {
