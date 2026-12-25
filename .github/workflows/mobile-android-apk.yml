@@ -2,6 +2,9 @@ name: Mobile Android APK
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - mobile-proxy-auth-unified
 
 permissions:
   contents: read
