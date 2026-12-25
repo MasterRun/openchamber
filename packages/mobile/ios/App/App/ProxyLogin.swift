@@ -8,7 +8,7 @@ import WebKit
 public final class ProxyLoginPlugin: CAPPlugin, CAPBridgedPlugin {
     public let identifier = "ProxyLoginPlugin"
     public let jsName = "ProxyLogin"
-    public let pluginMethods = ["open", "cancel", "clear", "request"].map {
+    public let pluginMethods: [CAPPluginMethod] = ["open", "cancel", "clear", "request"].map {
         CAPPluginMethod(name: $0, returnType: CAPPluginReturnPromise)
     }
 
