@@ -87,7 +87,6 @@ type MobileSessionsSheetProps = {
   onOpenChange: (open: boolean) => void;
   variant?: 'drawer' | 'sidebar';
   footer?: {
-    instanceLabel: string | null;
     onOpenInstances?: () => void;
     onOpenSettings: () => void;
     onOpenScheduled: () => void;
@@ -534,9 +533,7 @@ export const MobileSessionsSheet: React.FC<MobileSessionsSheetProps> = ({ open, 
             style={{ paddingBottom: 'calc(0.375rem + var(--oc-safe-area-bottom, 0px))' }}
           >
             <div className="flex min-w-0 items-center">
-              {footer.instanceLabel && footer.onOpenInstances ? (
-                <MobileInstanceButton label={footer.instanceLabel} onClick={footer.onOpenInstances} />
-              ) : null}
+              {footer.onOpenInstances ? <MobileInstanceButton onClick={footer.onOpenInstances} /> : null}
             </div>
             <div className="flex shrink-0 items-center gap-1">
               {footer.onOpenUpdate ? (

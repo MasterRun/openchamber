@@ -11,8 +11,10 @@ import { adoptRelayTunnel } from '@/lib/relay/runtime-tunnel';
 import type { RelayTunnelClient } from '@/lib/relay/tunnel-client';
 import { switchRuntimeEndpoint } from '@/lib/runtime-switch';
 import { createManagedRuntime } from '@/lib/managed-runtime';
-import { autoConnectLastInstance, findSavedConnectionByInstanceId, loadMobileConnectionHeaders, readConnections, reprobeActiveConnection, resumeMobileConnection, useMobileConnection } from './mobileConnections';
+import { autoConnectLastInstance, findActiveConnection, findSavedConnectionByInstanceId, getAutoConnectTargetLabel, loadMobileConnectionHeaders, readConnections, reprobeActiveConnection, resumeMobileConnection, secureTokenKeyOf, upsertMobileConnection, useMobileConnection } from './mobileConnections';
+import { MobileInstanceButton } from './MobileInstanceButton';
 import { proxyLogin, proxyText } from './mobileProxyLogin';
+import { createProxyTransport } from './mobileProxyTransport';
 
 const installDom = () => {
   const dom = new Window({ url: 'http://localhost' });
@@ -68,6 +70,84 @@ const mountConnectionHarness = async (answer: (url: string, method: string, head
   };
   return { connection, requests, state, unmount };
 };
+
+test('the footer follows the active binding and its name even when a different connection sorts first', async () => {
+  const restoreDom = installDom();
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  const url = 'https://app.example';
+  const candidates = [{ kind: 'direct' as const, url }];
+  const proxy = { kind: 'tinyauth' as const, baseUrl: url, loginUrl: 'https://id.example/login' };
+  try {
+    const [managed] = await upsertMobileConnection({ label: 'Managed', candidates, proxy });
+    const [direct] = await upsertMobileConnection({ label: 'Direct', candidates });
+    switchRuntimeEndpoint({ apiBaseUrl: url, runtimeKey: secureTokenKeyOf(direct) });
+    await act(async () => root.render(<I18nProvider><MobileInstanceButton onClick={() => {}} /></I18nProvider>));
+    expect(container.textContent).toBe('Direct');
+    await act(async () => switchRuntimeEndpoint({ apiBaseUrl: url, runtimeKey: secureTokenKeyOf(managed) }));
+    expect(getAutoConnectTargetLabel()).toBe('Direct');
+    expect(container.textContent).toBe('Managed');
+    await act(async () => switchRuntimeEndpoint({ apiBaseUrl: url, runtimeKey: secureTokenKeyOf(direct) }));
+    await act(async () => { await upsertMobileConnection({ id: direct.id, label: 'Renamed', candidates }); });
+    expect(container.textContent).toBe('Renamed');
+    await act(async () => switchRuntimeEndpoint({ apiBaseUrl: '', clientToken: null }));
+    expect(container.textContent).not.toBe('Renamed');
+    expect(container.querySelector('button')).toBeTruthy();
+  } finally {
+    await act(async () => root.unmount());
+    switchRuntimeEndpoint({ apiBaseUrl: '', clientToken: null });
+    await restoreDom();
+  }
+});
+
+test('only an activated proxy becomes the cold-start target, even when activation closes the picker immediately', async () => {
+  const { connection, unmount } = await mountConnectionHarness(() => Response.error());
+  const url = 'https://managed.example';
+  const contentType = 'application/json';
+  let authenticated = false;
+  let closePicker = true;
+  const login = createProxyTransport({
+    open: async () => ({ status: 'returned' }),
+    clear: async () => {},
+    cancel: async () => {},
+    request: async ({ phase, body }) => {
+      if (phase === 'health') return {
+        url: url + '/health', status: 200, contentType,
+        json: { status: 'ok', runtime: 'web', openchamberVersion: '1.13.2', serverId: 'managed' },
+      };
+      const session = { url: url + '/auth/session', contentType };
+      if (phase === 'password') {
+        authenticated = body?.password === 'fixture';
+        if (!authenticated) return { ...session, status: 401, json: { error: 'Invalid credentials' } };
+      }
+      if (!authenticated) return { ...session, status: 401, json: { authenticated, locked: true } };
+      return { ...session, status: 200, json: { authenticated, scope: 'client' }, runtimeReady: true, lease: 'visit' };
+    },
+  }, ({ id }) => {
+    switchRuntimeEndpoint({ apiBaseUrl: url, runtimeKey: 'proxy:' + id });
+    if (closePicker) login.invalidate(id);
+    return true;
+  });
+  const run = spyOn(proxyLogin, 'run').mockImplementation(login.run);
+  try {
+    const [direct] = await upsertMobileConnection({ label: 'Direct', candidates: [{ kind: 'direct', url: 'https://direct.example' }] });
+    await act(async () => connection().connect({ url, label: 'Managed', proxyLoginUrl: 'https://id.example/login' }));
+    expect(connection().pendingConnection?.serverId).toBe('managed');
+    await act(async () => connection().submitPassword('wrong'));
+    expect(getAutoConnectTargetLabel()).toBe('Direct');
+    await act(async () => connection().submitPassword('fixture'));
+    expect(findActiveConnection()?.label).toBe('Managed');
+    expect(getAutoConnectTargetLabel()).toBe('Managed');
+    await act(async () => { await connection().saveConnection({ id: direct.id, label: 'Renamed', url: 'https://direct.example' }); });
+    switchRuntimeEndpoint({ apiBaseUrl: '', clientToken: null });
+    closePicker = false;
+    expect(await autoConnectLastInstance()).toEqual({ status: 'connected' });
+    expect(findActiveConnection()?.label).toBe('Managed');
+  } finally {
+    run.mockRestore();
+    await unmount();
+  }
+});
 
 test('managed connection persists only policy and routes manual, password, cold resume and deletion away from direct HTTP', async () => {
   const { connection, requests, state, unmount } = await mountConnectionHarness(() => Response.error());

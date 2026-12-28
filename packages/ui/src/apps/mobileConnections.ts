@@ -26,7 +26,7 @@ import { fetchThroughRelayOnce, fetchThroughRelayWithRetry } from './mobileRelay
 import { mobileHeadersForUrl, mobileRequestHeadersSchema, type MobileRequestHeaders } from './mobileRequestHeaders';
 import { isAutoConnectSuppressed, resumeAutoConnect, suppressAutoConnect } from './mobileAutoConnectGate';
 import { proxyDetail, proxyLogin, proxyResumeOutcome, proxyText } from './mobileProxyLogin';
-import { parseProxyPolicy, proxyPolicy, type ProxyPolicy, type ProxyResult } from './mobileProxyTransport';
+import { parseProxyPolicy, proxyPolicy, type ProxyInstance, type ProxyPolicy, type ProxyResult } from './mobileProxyTransport';
 
 const MOBILE_CONNECTIONS_STORAGE_KEY = 'openchamber.mobile.connections.v1';
 export const MOBILE_CONNECTIONS_CHANGED_EVENT = 'openchamber:mobile-connections-changed';
@@ -110,16 +110,9 @@ export type MobileSavedConnection = {
   requestHeaders?: MobileRequestHeaders;
 };
 
-type MobilePendingConnection = {
-  proxy?: ProxyPolicy;
-  id: string;
-  label: string;
-  candidates: MobileTransportCandidate[];
-  serverId?: string;
-  pushServerId?: string;
+type MobilePendingConnection = Pick<MobileSavedConnection, 'id' | 'label' | 'candidates' | 'proxy' | 'serverId' | 'pushServerId' | 'requestHeaders'> & {
   relay?: MobileRelayConfig;
   relayGrant?: string;
-  requestHeaders?: MobileRequestHeaders;
 };
 
 type MobileConnectInput = {
@@ -442,9 +435,14 @@ const writeConnections = (connections: MobileSavedConnection[]): boolean => {
   }
 };
 
+type ConnectionDraft = Omit<MobileConnectionIdentity, 'proxy'> & Pick<MobileSavedConnection, 'label' | 'instanceId' | 'clientToken'> & {
+  proxy?: ProxyPolicy | null;
+  preserveLastUsed?: boolean;
+};
+
 const upsertConnectionInList = (
   connections: MobileSavedConnection[],
-  draft: { id?: string; label: string; candidates: MobileTransportCandidate[]; serverId?: string; pushServerId?: string; instanceId?: string; clientToken?: string; hasToken?: boolean; proxy?: ProxyPolicy | null },
+  draft: ConnectionDraft & { hasToken?: boolean },
 ): MobileSavedConnection[] => {
   const existing = (draft.id ? connections.find((item) => item.id === draft.id) : undefined)
     ?? connections.find((item) => isSameDevice(item, { ...draft, proxy: draft.proxy ?? undefined }));
@@ -459,7 +457,7 @@ const upsertConnectionInList = (
     instanceId: draft.instanceId ?? existing?.instanceId,
     requestHeadersKey: existing?.requestHeadersKey,
     requestHeaders: existing?.requestHeaders,
-    lastUsedAt: Date.now(),
+    lastUsedAt: draft.preserveLastUsed ? existing?.lastUsedAt ?? 0 : Date.now(),
     ...(native
       ? { hasToken: draft.hasToken ?? (Boolean(draft.clientToken) || existing?.hasToken || false) }
       : { clientToken: draft.clientToken ?? existing?.clientToken, hasToken: Boolean(draft.clientToken ?? existing?.clientToken) }),
@@ -572,7 +570,7 @@ export const loadMobileConnections = async (): Promise<MobileSavedConnection[]> 
 };
 
 const persistMobileConnection = async (
-  connection: { id?: string; label: string; candidates: MobileTransportCandidate[]; serverId?: string; pushServerId?: string; instanceId?: string; clientToken?: string; requestHeaders?: MobileRequestHeaders | null; proxy?: ProxyPolicy | null },
+  connection: ConnectionDraft & { requestHeaders?: MobileRequestHeaders | null },
 ): Promise<MobileSavedConnection[]> => {
   let newHeadersKey: string | undefined;
   if (isCapacitorApp() && connection.requestHeaders) {
@@ -782,10 +780,7 @@ const switchToTransport = (
   scheduleCandidateRefresh();
 };
 
-export const getAutoConnectTargetLabel = (): string | null => {
-  const candidate = readConnections()[0];
-  return candidate?.label?.trim() ? candidate.label : null;
-};
+export const getAutoConnectTargetLabel = (): string | null => readConnections()[0]?.label ?? null;
 
 export type AutoConnectOutcome =
   | { status: 'proxy-blocked'; label: string; reason: ProxyResult['kind']; detail?: ProxyResult['detail'] }
@@ -809,6 +804,13 @@ export const suppressAutoConnectUntilManualConnect = (): void => {
 };
 let notificationSwitchCount = 0;
 
+const rememberActiveProxy = ({ id, proxy, expectedServerId }: ProxyInstance): void => {
+  const connections = readConnections();
+  const saved = connections.find(isActiveRuntimeConnection);
+  if (saved?.id !== id || saved.proxy?.baseUrl !== proxy.baseUrl || saved.proxy.loginUrl !== proxy.loginUrl) return;
+  writeConnections(upsertConnectionInList(connections, { ...saved, serverId: expectedServerId }));
+};
+
 const connectSavedConnection = async (
   candidate: MobileSavedConnection,
   options: { fast: boolean; skipIfConnected?: boolean; selectionGeneration?: number; allowDuringNotificationSwitch?: boolean; expectedServerId?: string },
@@ -818,7 +820,7 @@ const connectSavedConnection = async (
       && !(options.skipIfConnected && getRuntimeApiBaseUrl());
     if (!current()) return { status: 'no-candidate' };
     const result = await proxyLogin.run({ id: candidate.id, proxy: candidate.proxy,
-      expectedServerId: pushServerIdOf(candidate) ?? options.expectedServerId }, { current });
+      expectedServerId: pushServerIdOf(candidate) ?? options.expectedServerId }, { current, onActivated: rememberActiveProxy });
     if (result.kind === 'connected') return { status: 'connected' };
     if (!current() || result.kind === 'stale') return { status: 'no-candidate' };
     return { status: 'proxy-blocked', label: candidate.label, reason: result.kind, detail: result.detail };
@@ -1116,16 +1118,13 @@ const transportMatchesCurrentRuntime = (transport: ChosenTransport): boolean =>
     ? isRelayModeActive()
     : !isRelayModeActive() && isSameConnectionUrl(transport.url, getRuntimeApiBaseUrl());
 
-export const findActiveConnection = (requireStorage = false): MobileSavedConnection | null => {
-  const runtimeKey = getRuntimeKey();
-  if (!runtimeKey) return null;
-  return readConnections(requireStorage).find((connection) => secureTokenKeyOf(connection) === runtimeKey) ?? null;
-};
-
 export const isActiveRuntimeConnection = (connection: MobileSavedConnection): boolean => {
   const runtimeKey = getRuntimeKey();
   return Boolean(runtimeKey) && secureTokenKeyOf(connection) === runtimeKey;
 };
+
+export const findActiveConnection = (requireStorage = false): MobileSavedConnection | null =>
+  getRuntimeKey() ? readConnections(requireStorage).find(isActiveRuntimeConnection) ?? null : null;
 
 type ReprobeOutcome = 'switched' | 'unchanged' | 'unreachable' | 'relay-limit' | 'needs-login' | 'no-connection' | 'identity-mismatch' | 'proxy-blocked';
 
@@ -1389,13 +1388,13 @@ export const useMobileConnection = (onConnected: () => void): UseMobileConnectio
         const id = previous?.id ?? generateUuid();
         const current = () => selection === connectionSelectionGeneration && proxyOperation.current === id;
         proxyOperation.current = id;
-        const draft = { id, label, proxy, candidates: [{ kind: 'direct' as const, url: proxy.baseUrl }] };
+        const draft = { id, label, proxy, candidates: [{ kind: 'direct' as const, url: proxy.baseUrl }], preserveLastUsed: true };
         if (!previous) await persistMetadata(draft);
         if (!current()) return;
         const expectedServerId = previous ? pushServerIdOf(previous) ?? undefined : undefined;
-        const result = await proxyLogin.run({ id, proxy, expectedServerId }, { manual: true, openLogin: input.openProxyLogin, current });
+        const result = await proxyLogin.run({ id, proxy, expectedServerId }, { manual: true, openLogin: input.openProxyLogin, current, onActivated: rememberActiveProxy });
         if (!current() || result.kind === 'stale') return;
-        if (result.serverId && !expectedServerId) await persistMetadata({ ...draft, serverId: result.serverId });
+        if (result.kind !== 'connected' && result.serverId && !expectedServerId) await persistMetadata({ ...draft, serverId: result.serverId });
         if (!current()) return;
         if (result.kind === 'connected') onConnected();
         else if (result.kind === 'session-locked' || result.kind === 'client-required') {
@@ -1434,7 +1433,7 @@ export const useMobileConnection = (onConnected: () => void): UseMobileConnectio
         return;
       }
       if (result.status === 'needs-login') {
-        const next = await persistMetadata({ id: saved?.id, label, candidates, requestHeaders: headerUpdate });
+        const next = await persistMetadata({ id: saved?.id, label, candidates, requestHeaders: headerUpdate, preserveLastUsed: true });
         setPendingConnection({
           id: next[0].id,
           label,
@@ -1542,6 +1541,7 @@ export const useMobileConnection = (onConnected: () => void): UseMobileConnectio
         proxyOperation.current = id;
         const current = () => isCurrentOperation() && selection === connectionSelectionGeneration && proxyOperation.current === id;
         const result = await proxyLogin.run({ id, proxy: pendingConnection.proxy, expectedServerId: serverId }, {
+          onActivated: rememberActiveProxy,
           manual: true, current, body: { password, trustDevice: true, issueClientToken: true, clientLabel: 'OpenChamber Mobile',
             clientKind: 'mobile', devicePlatform: mobileDevicePlatform(), dedupeKey: mobileClientDedupeKey() },
         });
@@ -1657,7 +1657,7 @@ export const useMobileConnection = (onConnected: () => void): UseMobileConnectio
         if (existing?.proxy && (existing.proxy.baseUrl !== proxy?.baseUrl || existing.proxy.loginUrl !== proxy?.loginUrl)) await proxyLogin.clear(existing.id);
         if (proxy) {
           const next = await persistMetadata({ id: input.id, label: input.label?.trim() || getConnectionLabel(proxy.baseUrl),
-            proxy, candidates: [{ kind: 'direct', url: proxy.baseUrl }], requestHeaders: null });
+            proxy, candidates: [{ kind: 'direct', url: proxy.baseUrl }], requestHeaders: null, preserveLastUsed: true });
           return next[0];
         }
       } catch {
@@ -1696,7 +1696,7 @@ export const useMobileConnection = (onConnected: () => void): UseMobileConnectio
     }
     try {
       const requestHeaders = input.requestHeaders === undefined ? undefined : await resolveConnectionHeaders(input, candidates, existing ?? undefined) ?? null;
-      const next = await persistMetadata({ id: input.id, label, candidates, clientToken, requestHeaders, proxy: null });
+      const next = await persistMetadata({ id: input.id, label, candidates, clientToken, requestHeaders, proxy: null, preserveLastUsed: true });
       if (existing && isActiveRuntimeConnection(existing) && !isRelayModeActive() && input.requestHeaders !== undefined) {
         switchToTransport({ kind: 'direct', url: getRuntimeApiBaseUrl() }, getRuntimeBearerTokenSync() || null, {
           runtimeKey: getRuntimeKey(), requestHeaders: requestHeaders ?? undefined,

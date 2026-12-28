@@ -87,6 +87,7 @@ export const raceWithTimeout = async <T,>(timeoutMs: number, operation: Promise<
   let timeoutId: number | undefined;
   const timeout = new Promise<null>((resolve) => {
     timeoutId = window.setTimeout(() => {
+      timeoutId = undefined;
       onTimeout?.();
       resolve(null);
     }, timeoutMs);

@@ -60,7 +60,13 @@ export type ProxyResult = {
   serverId?: string;
   detail?: string;
 };
-type Options = { manual?: boolean; openLogin?: boolean; body?: PasswordBody; current?: () => boolean };
+type Options = {
+  manual?: boolean;
+  openLogin?: boolean;
+  body?: PasswordBody;
+  current?: () => boolean;
+  onActivated?: (instance: ProxyInstance) => void;
+};
 
 const runtimeTag = () => {
   try {
@@ -188,8 +194,10 @@ export const createProxyTransport = (plugin: ProxyLoginPlugin, activate?: Activa
             phase = 'session';
             break;
           case 'ready': {
+            const target = { ...instance, expectedServerId: serverId };
             const available = response.runtimeReady === true && response.lease && activate
-              && await activate({ ...instance, expectedServerId: serverId }, response.lease, controller.signal, current);
+              && await activate(target, response.lease, controller.signal, current);
+            if (available) options.onActivated?.(target);
             if (controller.signal.aborted) return { kind: 'stale' };
             return { kind: available ? 'connected' : 'runtime-unavailable', serverId, detail: available ? undefined : detailOf(`http-${response.status}`, runtimeTag()) };
           }
